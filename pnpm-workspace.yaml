@@ -20,6 +20,7 @@ overrides:
   "@types/parse-path": "7.0.3"
   shell-quote: ">=1.11.0"
   proxy-addr: ">=2.0.8"
+  cross-spawn: "^7.1.0"
 
 onlyBuiltDependencies:
   - "@more-tech/react-native-libsodium"
