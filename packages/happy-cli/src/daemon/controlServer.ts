@@ -21,7 +21,7 @@ export function createDaemonControlServer({
   getConnectionStatus,
 }: {
   getChildren: () => TrackedSession[];
-  stopSession: (sessionId: string) => boolean;
+  stopSession: (sessionId: string) => { success: boolean; error?: string };
   spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
   requestShutdown: () => void;
   onHappySessionWebhook: (sessionId: string, metadata: Metadata, encryption?: SessionEncryptionData) => void;
@@ -133,7 +133,7 @@ export function createDaemonControlServer({
     const { sessionId } = request.body;
 
     logger.debug(`[CONTROL SERVER] Stop session request: ${sessionId}`);
-    return { success: stopSession(sessionId) };
+    return stopSession(sessionId);
   });
 
   // Spawn new session

@@ -5,6 +5,7 @@ import { createDaemonControlServer } from './controlServer';
 let controlToken: string;
 let server: FastifyInstance;
 let onHappySessionWebhook: ReturnType<typeof vi.fn>;
+let stopSession: ReturnType<typeof vi.fn>;
 
 function controlRoutes(): string[] {
   const table = server.printRoutes({ method: 'POST', commonPrefix: false });
@@ -25,9 +26,10 @@ async function post(path: string, authorization?: string, body: object = {}) {
 
 beforeEach(async () => {
   onHappySessionWebhook = vi.fn();
+  stopSession = vi.fn(() => ({ success: true }));
   const control = createDaemonControlServer({
     getChildren: () => [],
-    stopSession: () => true,
+    stopSession,
     spawnSession: async () => ({ type: 'success', sessionId: 'spawned-session' }),
     requestShutdown: vi.fn(),
     onHappySessionWebhook,
@@ -85,5 +87,19 @@ describe('/session-started metadata validation', () => {
       expect.objectContaining({ hostPid: 42, unrelatedMetadata: 'preserved' }),
       undefined,
     );
+  });
+});
+
+describe('/stop-session', () => {
+  it('returns stop-session errors and omits them on success', async () => {
+    stopSession.mockReturnValueOnce({ success: false, error: 'Session has conflicting live claims' });
+
+    const failed = await post('/stop-session', `Bearer ${controlToken}`, { sessionId: 'conflicting-session' });
+    expect(failed.statusCode).toBe(200);
+    expect(failed.json()).toEqual({ success: false, error: 'Session has conflicting live claims' });
+
+    const succeeded = await post('/stop-session', `Bearer ${controlToken}`, { sessionId: 'stoppable-session' });
+    expect(succeeded.statusCode).toBe(200);
+    expect(succeeded.json()).toEqual({ success: true });
   });
 });

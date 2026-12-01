@@ -1096,7 +1096,7 @@ export async function startDaemon(): Promise<void> {
     // Start control server
     const { port: controlPort, controlToken, stop: stopControlServer } = await startDaemonControlServer({
       getChildren: getCurrentChildren,
-      stopSession: (sessionId) => stopSession(sessionId).success,
+      stopSession,
       spawnSession,
       requestShutdown: () => requestShutdown('happy-cli'),
       onHappySessionWebhook,

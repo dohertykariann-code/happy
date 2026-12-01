@@ -27,7 +27,7 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); rmSync(dir, { recursive: true, force: true }); });
 
 it('1.2.6 client cannot discover the new daemon for registration or its force-kill fallback', async () => {
-  const server = createDaemonControlServer({ getChildren: () => [], stopSession: vi.fn(), spawnSession: vi.fn(),
+  const server = createDaemonControlServer({ getChildren: () => [], stopSession: vi.fn(() => ({ success: true })), spawnSession: vi.fn(),
     onHappySessionWebhook: vi.fn(), requestShutdown: vi.fn() });
   try {
     writeDaemonState({ ...state, controlToken: server.controlToken });
