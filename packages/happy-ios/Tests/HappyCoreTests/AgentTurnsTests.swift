@@ -156,8 +156,8 @@ final class AgentTurnsTests: XCTestCase {
         var (conversation, _, updates) = await open(server)
         let snapshot = try await next(&updates) { $0.items.count >= 4 }
         XCTAssertEqual(snapshot.items.map(\.id), ["u-r", "m-r", "t1", "m-r/2", "r:status"])
-        XCTAssertEqual(snapshot.items[2].role, .tool(.init(name: "exec_command", status: "completed", presentation: AgentWire.Presentation(type: "exec_command", command: "ls"))))
-        XCTAssertEqual(snapshot.items[4].role, .turnEnd(.init(reason: "completed", durationMs: 12_000, tools: 1, copyText: "Done.")))
+        XCTAssertEqual(snapshot.items[2].role, .tool(.init(name: "exec_command", status: "completed", presentation: AgentWire.Presentation(type: "exec_command", command: "ls"), callId: "t1")))
+        XCTAssertEqual(snapshot.items[4].role, .turnEnd(.init(reason: "completed", durationMs: 12_000, tools: 1, copyText: "Done.", endedAt: 13_000)))
         XCTAssertEqual(Set(snapshot.items.map(\.turn)), ["r"])
         await conversation.stop()
     }
@@ -177,7 +177,7 @@ final class AgentTurnsTests: XCTestCase {
         XCTAssertEqual(tool.presentation?.operations?.first?.name, "a.swift")
         await engine.spaces.externalEvent(TurnServer.event("run.finished", ["run": .object(["id": .string("live"), "status": .string("completed"), "reason": .string("completed"), "startedAt": .number(1_000), "endedAt": .number(64_000)])]))
         let ended = try await next(&updates) { $0.items.contains { $0.id == "live:status" } }
-        XCTAssertEqual(ended.items.last?.role, .turnEnd(.init(reason: "completed", durationMs: 63_000, tools: 1, copyText: nil)))
+        XCTAssertEqual(ended.items.last?.role, .turnEnd(.init(reason: "completed", durationMs: 63_000, tools: 1, copyText: nil, endedAt: 64_000)))
         await conversation.stop()
     }
 
@@ -239,8 +239,17 @@ actor TurnServer: AgentTransport {
     }
 
     static func message(_ id: String, role: String, content: [JSONValue]) -> JSONValue {
-        .object(["id": .string(id), "role": .string(role), "createdAt": .number(1), "metadata": .object([:]), "content": .array(content)])
+        var message: [String: JSONValue] = ["id": .string(id), "role": .string(role), "createdAt": .number(1), "metadata": .object([:]), "content": .array(content)]
+        // What the schema asks of a person's message (`MessageSchema`).
+        if role == "user" { message.merge(userFields) { _, new in new } }
+        return .object(message)
     }
+
+    /// An accepted person's message's own fields.
+    static let userFields: [String: JSONValue] = [
+        "status": .string("accepted"), "delivery": .string("queue"), "runId": .string("r"),
+        "mode": .object(["providerId": .string("p"), "modelId": .string("m"), "effort": .string("medium"), "serviceTier": .null, "permissionMode": .string("auto")]),
+    ]
 
     static func run(_ id: String, ended: Bool, content: [Any]) -> JSONValue {
         let blocks: [JSONValue] = content.map { part in

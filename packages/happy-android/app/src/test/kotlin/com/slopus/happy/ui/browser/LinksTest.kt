@@ -40,12 +40,6 @@ import com.slopus.happy.ui.changelog.ChangelogTags
 import com.slopus.happy.ui.chat.MessageCallbacks
 import com.slopus.happy.ui.chat.MessageView
 import com.slopus.happy.ui.chat.userMessageBubblePalette
-import com.slopus.happy.ui.connection.PlaceRead
-import com.slopus.happy.ui.connection.SurfaceBody
-import com.slopus.happy.ui.connection.SurfaceScreen
-import com.slopus.happy.ui.home.BotFacePicker
-import com.slopus.happy.ui.home.BotFaceTags
-import com.slopus.happy.ui.home.HomeDockBot
 import com.slopus.happy.ui.onboarding.DESKTOP_URL
 import com.slopus.happy.ui.onboarding.LinkComputerContent
 import com.slopus.happy.ui.onboarding.OnboardingContentTags
@@ -254,17 +248,6 @@ class LinksTest {
         assertTrue(calls.taps.isEmpty())
     }
 
-    @Test fun surfaceDocumentLinks() {
-        val calls = Calls()
-        rule.setHappyContent {
-            ProvideLinks(opener(calls)) {
-                SurfaceScreen("Plan", PlaceRead.Ready(SurfaceBody.Document("[example link here](https://example.com/page) and more")), {}, {}, {})
-            }
-        }
-        assertLinkSite({ rule.node(MarkdownTags.TEXT) }, url, calls)
-        assertEquals(listOf(url), calls.taps)
-    }
-
     @Test fun legacyChatMessageLinks() {
         val calls = Calls()
         val row = ChatRow.AgentText(ChatMessage.AgentText("m1", 1L, "x"), blocks)
@@ -301,15 +284,6 @@ class LinksTest {
         assertEquals(1, opened)
     }
 
-    @Test fun botFaceCreditLink() {
-        val calls = Calls()
-        val opened = mutableListOf<String>()
-        val bot = HomeDockBot(creating = true, name = "", faces = listOf(null, null, null, null), slot = 0, artist = "Ada", artistUrl = url)
-        rule.setHappyContent { ProvideLinks(opener(calls)) { BotFacePicker(bot, onPick = {}, onRoll = {}, onOpenUrl = { opened += it }) } }
-        assertLinkSite({ rule.node(BotFaceTags.CREDIT) }, url, calls)
-        assertEquals(listOf(url), opened)
-    }
-
     @Test fun aboutRowsOfferTheMenuAndStillOpenOnATap() {
         val calls = Calls()
         val opened = mutableListOf<String>()
@@ -336,5 +310,26 @@ class LinksTest {
         val started = org.robolectric.Shadows.shadowOf(ApplicationProvider.getApplicationContext<android.app.Application>()).nextStartedActivity
         assertEquals("mailto:someone@example.com", started?.dataString)
         assertTrue(opener.proxied)
+    }
+
+    @Test fun agentLinksTheAppOpensItselfGoNowhereElse() {
+        val browsed = mutableListOf<String>()
+        val app = mutableListOf<String>()
+        val opener = LinkOpener.agent(ApplicationProvider.getApplicationContext(), "Studio", app = { url -> url.startsWith("happy://").also { if (it) app += url } }) { browsed += it }
+        opener.open("happy://artifacts/r1")
+        opener.open(url)
+        assertEquals(listOf("happy://artifacts/r1"), app)
+        assertEquals(listOf(url), browsed)
+        assertEquals(null, org.robolectric.Shadows.shadowOf(ApplicationProvider.getApplicationContext<android.app.Application>()).nextStartedActivity)
+    }
+
+    @Test fun legacyTapsLeaveTheAppsOwnLinksAlone() {
+        val opened = mutableListOf<String>()
+        val system = object : UriHandler { override fun openUri(uri: String) { opened += uri } }
+        val opener = LinkOpener.legacy(ApplicationProvider.getApplicationContext(), system)
+        opener.open("happy://artifacts/r1")
+        opener.open("happy://abcdefghijklmnopqrstuvwx/agents/a1")
+        opener.open(url)
+        assertEquals(listOf(url), opened)
     }
 }

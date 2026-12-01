@@ -1,5 +1,6 @@
 #if canImport(UIKit)
 import HappyCore
+import HappyLayout
 import HappyStore
 import UIKit
 
@@ -10,13 +11,21 @@ import UIKit
 // harness, the last ones picked, with that text as the first message. The
 // machine and folder are picked in the middle of the empty chat, as Happy
 // Agent's new work picks Task or Bot (`NewWorkPanel`'s `.session`); the
-// machine only on an account with more than one. The screen then becomes
-// the session's chat in place (`becomeChat`): the same screen and the same
-// composer, retargeted.
+// machine only on an account with more than one. Where the computer's
+// Happy Agent makes them, a task or a bot is picked there too, as home's
+// dock offered: Happy Agent makes it on that computer, with the first send
+// as its first message. The screen then becomes the session's chat in
+// place (`becomeChat`): the same screen and the same composer, retargeted.
 //
-// A start that fails or is refused says why, and the text stays in the
-// composer and the draft for another send. Leaving before it has answered
-// stops it; the draft stays for the next compose.
+// Pictures, videos and files picked with "+" before there is a session go
+// with that first message: once the session is made, the start hands them
+// to its outbox ahead of the text, which uploads them to it and keeps them
+// across a relaunch until they are sent (`takesAttachments`).
+//
+// A start that fails or is refused says why, and the text and the picked
+// files stay in the composer (the text in the draft too) for another send.
+// Leaving before it has answered stops it; the draft stays for the next
+// compose.
 
 enum ComposeChat {
     static let prefix = "compose-chat:"
@@ -50,20 +59,27 @@ final class LegacyComposeStart: NSObject {
 
     init(context: AppContext, account: AccountSession) {
         let snapshot = account.homeFeed.latest ?? LegacyHomeSnapshot(machines: MachinesSnapshot(synced: false, machines: []), sessions: [])
+        let drafts = NewSessionDraftStore.shared(for: context.account.localSettings)
+        // A computer picked on an earlier compose holds a kept bot or task
+        // no longer: this one routes it again.
+        drafts.pickedMachineId = nil
         composer = NewSessionComposer(
-            drafts: NewSessionDraftStore.shared(for: context.account.localSettings),
+            drafts: drafts,
             snapshot: snapshot,
             ops: account.homeOps
         )
         starter = Self.makeStarter(account)
+        // Hears the keyboard from now, before this screen's comes up with it.
+        _ = KeyboardReserve.shared
         super.init()
         starter.presenter = self
         starter.onPhaseChange = { [weak self] _ in self?.onChange?() }
         composer.onChange = { [weak self] in
             guard let self else { return }
-            if followMachine() { return }
+            if settleKind() || followMachine() { return }
             onChange?()
         }
+        _ = settleKind()
         let snapshots = account.homeFeed.snapshots()
         feed = Task { [weak self] in
             for await snapshot in snapshots {
@@ -79,17 +95,139 @@ final class LegacyComposeStart: NSObject {
 
     var isStarting: Bool { starter.isStarting }
 
-    /// "Starting Claude…" and the rest while the start runs.
+    /// "Starting Claude…", "Creating task…" and the rest while the start runs.
     var progress: String? {
         let choices = composer.choices
-        return NewSessionProgress.label(phase: starter.phase, agentName: choices.currentAgent.name, picksWorkspaces: choices.picksWorkspaces)
+        return NewSessionProgress.label(
+            phase: starter.phase, agentName: choices.currentAgent.name, picksWorkspaces: choices.picksWorkspaces,
+            createsBot: drafts.createsBot, createsTask: drafts.createsTask
+        )
     }
 
-    /// The machine is asked only when there is more than one to choose.
-    var asksMachine: Bool { composer.choices.machineOptions.count > 1 }
+    // MARK: Kind
 
-    /// The machine the first send goes to, as its picker names it.
-    var machineName: String { composer.choices.currentMachine?.name ?? Strings.Home.selectMachine }
+    /// Session, and Task where some computer's Happy Agent on the account
+    /// makes them (picking one goes there); an account of Happy CLI
+    /// computers alone offers Session only. No bot is made here for now,
+    /// even where Happy Agent makes them (Kirill).
+    var kinds: [HomeDockKind] {
+        HomeDockKind.offered(supportsBots: false, supportsTasks: composer.choices.offersTasks)
+    }
+
+    var kind: HomeDockKind {
+        HomeDockKind.current(createsBot: drafts.createsBot, createsTask: drafts.createsTask)
+    }
+
+    static let allKinds: [HomeDockKind] = [.session, .task]
+
+    /// This account's computers have been fetched, now or on an earlier
+    /// launch (its store keeps them).
+    var knowsComputers: Bool { composer.choices.machinesSynced }
+
+    /// The kinds the panel shows: every one once this account's computers
+    /// have been fetched (ever: the store keeps them, so from the first
+    /// frame after that) and one of them is a Happy Agent that makes a
+    /// task; else a session alone, which hides the control (Kirill).
+    /// So an account of Happy CLI computers only never sees it, and it
+    /// never shows while the computers are not known yet, only to go.
+    var shownKinds: [HomeDockKind] {
+        knowsComputers && kinds.count > 1 ? Self.allKinds : [.session]
+    }
+
+    /// A bot kept in the draft from before, or a task on an account whose
+    /// computers make none now, is a session again: nothing on screen
+    /// could pick it back. True when it moved the draft.
+    private func settleKind() -> Bool {
+        guard kind == .bot || (composer.choices.machinesSynced && !kinds.contains(kind)), sessionId == nil, !isStarting else { return false }
+        composer.selectKind(.session)
+        return true
+    }
+
+    /// The kinds that can be picked: those some computer makes, the one
+    /// already picked, and while the computers are still arriving, all
+    /// (where it goes is settled when they are in).
+    var enabledKinds: Set<HomeDockKind> {
+        var enabled = Set(kinds).union([kind])
+        if !composer.choices.machinesSynced { enabled.formUnion(Self.allKinds) }
+        return enabled
+    }
+
+    func setKind(_ kind: HomeDockKind) {
+        guard !isStarting, sessionId == nil else { return }
+        composer.selectKind(kind)
+    }
+
+    /// The name field, as typed: a pasted line break becomes a space and
+    /// the daemon's ceiling is kept. Returns what the field should hold.
+    func setBotName(_ name: String) -> String {
+        let sanitized = BotName.sanitize(name)
+        drafts.setBotName(sanitized)
+        return sanitized
+    }
+
+    /// What the composer asks for: the first message of a task, or of the
+    /// session or bot the harness runs.
+    var placeholder: String {
+        let choices = composer.choices
+        switch kind {
+        case .task: return Strings.Tasks.placeholder
+        case .bot: return NewSessionChoices.promptPlaceholder(agentKey: choices.currentAgent.key, agentName: choices.currentAgent.name)
+        case .session: return choices.promptPlaceholder
+        }
+    }
+
+    /// Pictures and files picked before the session exists go with the
+    /// first send, as home's dock took them: a bot or a task is Happy
+    /// Agent's, a session the harness picked.
+    var takesAttachments: Bool {
+        SessionComposerRules.canUseAttachments(starting: kind == .session ? composer.choices.resolvedAgent : .rig)
+    }
+
+    /// The machine the first send goes to, as its picker names it; while
+    /// the computers are still arriving, that they are.
+    var machineName: String {
+        let choices = composer.choices
+        if choices.awaitsComputers { return Strings.ComposeTarget.loading }
+        return choices.currentMachine?.name ?? Strings.Home.selectMachine
+    }
+
+    /// The computer row's chip: online in green, what doesn't answer in
+    /// the warning colour, grey while the computers are still arriving.
+    var machineStatus: (text: String, color: UIColor)? {
+        if composer.choices.awaitsComputers { return (Strings.ComposeTarget.loadingStatus, UIColor(Palette.textSecondary)) }
+        guard let target = composer.choices.currentTarget else { return nil }
+        let offline = composer.choices.offline
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        return (Strings.ComposeTarget.label(target, offline: offline, now: now),
+                UIColor(offline == nil ? Palette.sessionStatusOnline : Palette.warningText))
+    }
+
+    /// Why the first send can't reach the computer now, in full; nil while
+    /// it can.
+    var machineWarning: String? {
+        if composer.choices.awaitsComputers { return Strings.ComposeTarget.stillLoading }
+        return composer.choices.offline.map(Strings.ComposeTarget.offline)
+    }
+
+    /// The status dot a computer wears in the menu, as the session list's.
+    static func dot(_ color: UIColor) -> UIImage {
+        let side: CGFloat = 8
+        return UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { _ in
+            color.setFill()
+            UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: side, height: side)).fill()
+        }.withRenderingMode(.alwaysOriginal)
+    }
+
+    private static func status(_ target: MachineTarget, for kind: HomeDockKind) -> (text: String, color: UIColor) {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let online = target.isOnline(for: kind)
+        return (Strings.ComposeTarget.status(target, for: kind, now: now),
+                UIColor(online ? Palette.sessionStatusOnline : Palette.sessionStatusDisconnected))
+    }
+
+    /// A bot's name refused before anything starts: true when the screen
+    /// asked for it in place; false leaves it to an alert.
+    var askName: ((String) -> Bool)?
 
     /// The folder on it, as its picker names it.
     var folderName: String { composer.choices.currentProject?.name ?? Strings.Home.noProject }
@@ -118,9 +256,38 @@ final class LegacyComposeStart: NSObject {
         drafts.setInput(text)
         let started = drafts.draft
         let bot = drafts.bot
+        let createsTask = drafts.createsTask
+        let attachments = message.attachments
+        // Nothing is asked before the computers are known: the panel
+        // isn't up yet to ask it.
+        if !knowsComputers, let warning = machineWarning {
+            showStartError(warning)
+            throw Refused(message: warning)
+        }
+        // A bot's name is asked for where it is typed, before anything
+        // starts; the text stays in the composer.
+        if bot.createsBot, let problem = BotName.problem(bot.botName) {
+            if askName?(problem) != true { showStartError(problem) }
+            throw Refused(message: problem)
+        }
+        // A computer that doesn't answer is said so in full before anything
+        // is asked of it; the text stays.
+        if let warning = machineWarning {
+            showStartError(warning)
+            throw Refused(message: warning)
+        }
         onChange?()
-        let resolved = await composer.launchPrepared(prompt: text, attachments: message.attachments)
-        guard composer.isCurrentTarget(started, bot: bot) else { throw Refused(message: SessionStarter.Message.startFailed) }
+        // A bot or a task is Happy Agent's on the chosen computer; the
+        // text is its first message either way.
+        let resolved = bot.createsBot
+            ? await composer.launchBotPrepared(prompt: text, attachments: attachments)
+            : createsTask
+            ? await composer.launchTaskPrepared(prompt: text, attachments: attachments)
+            : await composer.launchPrepared(prompt: text, attachments: attachments)
+        // If the target moved meanwhile (another computer, path, harness,
+        // kind or bot name), nothing starts.
+        let isCurrentTarget = { composer.isCurrentTarget(started, bot: bot, createsTask: createsTask) }
+        guard isCurrentTarget() else { throw Refused(message: SessionStarter.Message.startFailed) }
         let launch: NewSessionLaunch
         switch resolved {
         case .success(let value):
@@ -131,13 +298,20 @@ final class LegacyComposeStart: NSObject {
             onChange?()
             throw Refused(message: message)
         }
-        guard let sessionId = await starter.start(launch, isCurrentTarget: { composer.isCurrentTarget(started, bot: bot) }) else {
+        guard let sessionId = await starter.start(launch, isCurrentTarget: isCurrentTarget) else {
             onChange?()
             throw Refused(message: SessionStarter.Message.startFailed)
         }
         self.sessionId = sessionId
-        // Only what was sent is cleared: edits made while it ran stay.
+        // Only what was sent is cleared: edits made while it ran stay. The
+        // next compose offers a session again, and a next bot a clean name,
+        // as home's dock did.
         if drafts.draft.input == text { drafts.setInput("") }
+        if bot.createsBot {
+            if drafts.botName == bot.botName { drafts.setBotName("") }
+            drafts.setCreatesBot(false)
+        }
+        if createsTask { drafts.setCreatesTask(false) }
         onChange?()
         return sessionId
     }
@@ -161,9 +335,7 @@ final class LegacyComposeStart: NSObject {
         ])
     }
 
-    /// The chosen machine's folders, most recent first, a custom path, and
-    /// the harness when there is a choice of one; built as it opens, so it
-    /// lists the machine chosen now.
+    /// The chosen machine's folders, most recent first, and a custom path.
     func folderMenu() -> UIMenu {
         UIMenu(children: [
             UIDeferredMenuElement.uncached { [weak self] completion in
@@ -172,25 +344,63 @@ final class LegacyComposeStart: NSObject {
         ])
     }
 
+    func harnessMenu() -> UIMenu {
+        UIMenu(children: [
+            UIDeferredMenuElement.uncached { [weak self] completion in
+                completion(self?.harnessMenuElements() ?? [])
+            },
+        ])
+    }
+
+    /// The harness row with nothing to run: setup help, not a menu.
+    /// Nothing to run on the computer: the row is setup help. Not while the
+    /// computers are still arriving, when nothing is known yet.
+    var offersHarnessHelp: Bool { !composer.choices.hasAvailableHarness && !composer.choices.awaitsComputers }
+
+    func openHarnessHelp() {
+        guard offersHarnessHelp else { return }
+        host?.openBrowser(Strings.Home.harnessHelpURL)
+    }
+
+    func harnessMenuElements() -> [UIMenuElement] {
+        let composer = composer
+        return [Self.section(Strings.Home.harnessTitle, composer.choices.agentOptions, selected: composer.choices.currentAgent.key) {
+            composer.selectAgent($0)
+        }]
+    }
+
+    /// Online first, each with whether it answers; for a bot or a task only
+    /// the computers whose Happy Agent makes it.
     func machineMenuElements() -> [UIMenuElement] {
         let composer = composer
-        return [Self.section(Strings.Home.machineTitle, composer.choices.machineOptions, selected: composer.choices.currentMachine?.key) {
-            composer.selectMachine($0)
-        }]
+        let kind = kind
+        let selected = composer.choices.currentTarget?.id
+        let actions = composer.choices.machines(for: kind).map { target in
+            let status = Self.status(target, for: kind)
+            return UIAction(
+                title: target.name,
+                subtitle: status.text,
+                image: Self.dot(status.color),
+                state: target.id == selected ? .on : .off
+            ) { _ in composer.selectMachine(target.id) }
+        }
+        if actions.isEmpty, composer.choices.awaitsComputers {
+            let loading = UIAction(title: Strings.ComposeTarget.loading, attributes: .disabled) { _ in }
+            return [UIMenu(title: Strings.ComposeTarget.machinesTitle(kind), options: .displayInline, children: [loading])]
+        }
+        // Tapping the row while the computer is offline says why at the head.
+        let title = machineWarning ?? Strings.ComposeTarget.machinesTitle(kind)
+        return [UIMenu(title: title, options: .displayInline, children: actions)]
     }
 
     func folderMenuElements() -> [UIMenuElement] {
         let composer = composer
         let choices = composer.choices
         let custom = NewSessionChoices.Option(key: NewSessionChoices.customPathKey, name: Strings.Home.enterCustomPath, isAction: true)
-        var elements: [UIMenuElement] = [
+        return [
             Self.section(Strings.Home.projectsSection, choices.projectOptions, selected: choices.currentProject?.key) { composer.selectProject($0) },
             Self.section(nil, [custom], selected: nil) { [weak self] _ in self?.askForCustomPath() },
         ]
-        if choices.agentOptions.count > 1 {
-            elements.append(Self.section(Strings.Home.harnessTitle, choices.agentOptions, selected: composer.drafts.draft.agentType.rawValue) { composer.selectAgent($0) })
-        }
-        return elements
     }
 
     private static func section(_ title: String?, _ options: [NewSessionChoices.Option], selected: String?, select: @escaping (String) -> Void) -> UIMenu {
@@ -241,9 +451,6 @@ extension LegacyComposeStart: SessionStarterPresenter {
         guard let host else { return }
         Alerts.show(Strings.ImageUpload.notSupportedTitle, Strings.ImageUpload.notSupportedMessage, on: host)
     }
-
-    /// Compose makes sessions, never bots.
-    func offerBotFaceRetry(_ message: String) async -> Bool { false }
 }
 
 /// A `compose-chat:` composer's sends: the first starts the session.

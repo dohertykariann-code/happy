@@ -1,7 +1,20 @@
 package com.slopus.happy.conversation
 
+import com.slopus.happy.analytics.Analytics
+import com.slopus.happy.genui.GenUiActionResult
+import com.slopus.happy.analytics.AnalyticsEvent
+import com.slopus.happy.analytics.AnalyticsReasons
+import com.slopus.happy.analytics.ChatAddress
+import com.slopus.happy.analytics.CreateError
+import com.slopus.happy.analytics.Effort
+import com.slopus.happy.analytics.ErrorArea
+import com.slopus.happy.analytics.ErrorCode
+import com.slopus.happy.analytics.MessageSource
+import com.slopus.happy.analytics.ProviderKind
+import com.slopus.happy.analytics.SessionClient
 import androidx.compose.runtime.Immutable
 import com.slopus.happy.attachments.AttachmentPreview
+import com.slopus.happy.attachments.PendingPicture
 import com.slopus.happy.chat.arr
 import com.slopus.happy.chat.long
 import com.slopus.happy.chat.num
@@ -16,17 +29,22 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import java.io.File
+import java.util.Base64
 import kotlin.coroutines.CoroutineContext
 
 /** What a conversation hears from the agent connection's event stream. */
@@ -42,17 +60,22 @@ sealed interface ConversationSignal {
 @Immutable
 data class ComposerFocus(val serial: Int, val cursor: Int)
 
-/** A new chat before its first send has made it: what it will be, and whether it is being made now. */
+/**
+ * A new chat before its first send has made it: what it will be, and whether a first message has fixed it ([locked]).
+ * [bots] is false where people make no bots (Happy Cloud's come from its admin bot): it is a task, with no choice.
+ */
 @Immutable
-data class NewWork(val choice: WorkChoice, val making: Boolean = false)
+data class NewWork(val choice: WorkChoice, val locked: Boolean = false, val bots: Boolean = true)
 
-/** The composer's words and pictures went with the first message: [text] leaves the composer, unless edited since. */
-@Immutable
-data class ComposerTaken(val serial: Int, val text: String)
+/** A run's status, when it began and ended, and why it ended (`run.*` metadata). */
+internal data class RunInfo(val status: String, val startedAt: Long?, val endedAt: Long? = null, val reason: String? = null, val standalone: Boolean = false) {
+    companion object {
+        fun of(run: Run) = RunInfo(run.status, run.startedAt, run.endedAt, run.reason, run.standalone)
 
-/** New work that could not be made: nothing was sent, and the composer keeps everything. */
-@Immutable
-data class WorkFailure(val kind: WorkKind, val reason: Problem)
+        /** An event's run object; [status] where it says none. */
+        fun of(run: JsonObject, status: String) = RunInfo(run["status"].str ?: status, run["startedAt"].long, run["endedAt"].long, run["reason"].str, Run.standalone(run))
+    }
+}
 
 /** Everything a conversation screen draws. [rows] are newest first. */
 @Immutable
@@ -63,6 +86,13 @@ data class ConversationState(
     val loaded: Boolean = false,
     /** Bootstrap and newest history are being refreshed, including after a reconnect. */
     val syncing: Boolean = false,
+    /**
+     * The agent's history has been read since this conversation began following its events, and none were lost
+     * since: what shows is current, not only what this phone kept ([loaded] is true for that too).
+     */
+    val synced: Boolean = false,
+    /** When the agent's history was last read in full (ms since 1970), here or by what was kept; null if never. */
+    val syncedAt: Long? = null,
     val rows: List<ConversationRow> = emptyList(),
     val hasMore: Boolean = false,
     val loadingOlder: Boolean = false,
@@ -72,6 +102,10 @@ data class ConversationState(
     val mode: Mode? = null,
     /** What the composer can pick from; null until the computer's configuration is read. */
     val catalog: ModeCatalog? = null,
+    /** The slash commands the agent offers, in its order; empty until read, and where it offers none. */
+    val commands: List<SlashCommand> = emptyList(),
+    /** The provider's latest measurement of the conversation's context; null until one. */
+    val context: ContextMeasurement? = null,
     val working: Boolean = false,
     val activity: Activity? = null,
     /** The composer's text as this conversation keeps it, and a count that moves only when it came from elsewhere. */
@@ -81,6 +115,8 @@ data class ConversationState(
     val composerFocus: ComposerFocus? = null,
     val question: Question? = null,
     val answering: Boolean = false,
+    /** Why the last answer to [question] didn't go; it may go again. */
+    val answerFailure: Problem? = null,
     val stopping: Boolean = false,
     /** Why history could not be read. */
     val error: Problem? = null,
@@ -90,10 +126,13 @@ data class ConversationState(
     val knownTitle: String? = null,
     /** A new chat's Task or Bot and name; null once it is made. */
     val newWork: NewWork? = null,
-    /** The first message took the composer's words and pictures. */
-    val taken: ComposerTaken? = null,
-    /** Why new work could not be made, shown once. */
-    val workFailure: WorkFailure? = null,
+    /** A send the agent hasn't taken yet: on its way (its files going up first) or failed. */
+    val unsettledSends: Boolean = false,
+    /**
+     * The Gen UI action results the loaded messages carry (`metadata.genUiAction`)
+     * and those shown here before the computer's copy came ([Conversation.showActionResult]).
+     */
+    val actionResults: List<GenUiActionResult> = emptyList(),
 ) {
     val title: String? get() = agent?.title?.takeIf { it.isNotBlank() } ?: knownTitle?.takeIf { it.isNotBlank() }
     /** As the agent says ([AgentInfo.sendable]): an internal subagent, driven by its parent, or an archived chat takes no messages. */
@@ -107,8 +146,9 @@ data class ConversationState(
  * the agent, and the open question. A new chat is [newTask]: nothing is read
  * until its first send makes it, a task or a bot as [setChoice] last said,
  * under the same [agentId], so the screen becomes the real chat in place.
- * That first send waits in the composer while the work is made; a refusal
- * leaves it there ([ConversationState.workFailure]).
+ * That first send is drawn at once and the composer cleared; the work is
+ * made behind it (iOS c344a0cb3), and a refusal leaves the message failed,
+ * its Retry asking for the same work again under the same ids.
  *
  * Offline first: with a [keeper], the newest runs are kept on the phone
  * ([KeptConversation]) and shown as soon as the disk read returns; the agent
@@ -128,6 +168,8 @@ class Conversation(
     knownTitle: String? = null,
     /** A new chat's Task or Bot and name, as last left. */
     initialChoice: WorkChoice = WorkChoice(),
+    /** A new chat may be a bot; false makes it a task ([NewWork.bots]). */
+    private val makesBots: Boolean = true,
     /** The answer to `POST /v0/tasks` or `/v0/bots`, so home lists it at once. */
     private val onTaskCreated: (JsonObject) -> Unit = {},
     private val lane: CoroutineContext = Dispatchers.Default.limitedParallelism(1),
@@ -143,22 +185,90 @@ class Conversation(
     private val keepDelayMillis: Long = 1_000,
     /** Lays out the rows' text on [lane] before each publish, so the screen only draws it; null leaves it to the screen. */
     private val typesetter: RowTypesetter? = null,
+    /** Reads the chat: the connection's outbox, kept until the computer hears ([com.slopus.happy.agent.AgentSession.markRead]); null asks [api] once. */
+    private val read: (suspend (String) -> Unit)? = null,
+    /** What the Happy references in its messages read as ([AgentSession.references][com.slopus.happy.agent.AgentSession.references]); null leaves the tags as written. */
+    private val references: com.slopus.happy.references.ReferenceReader? = null,
+    /** Which settings pages its connection has: a link to any other reads as its words. Null leaves every link. */
+    private val hasSettingsPage: ((String) -> Boolean)? = null,
+    /**
+     * Its server is Happy Cloud's, which has no folders: files go as the
+     * agent's attachments, and one without that route says it takes none
+     * yet.
+     */
+    private val cloudFiles: Boolean = false,
+    /** Whether the computer takes attachments, as its connection found: shared by its conversations. */
+    private val attachmentRoute: AttachmentRoute = AttachmentRoute(),
+    /** Keeps an uploaded attachment's bytes where its tile reads them, so the sender never downloads its own; called on [io]. */
+    private val keepAttachment: (id: String, file: File) -> Unit = { _, _ -> },
+    /** Whether an installation is this conversation's connection's ([ConversationRowBuilder.here]). */
+    private val here: ((String) -> Boolean)? = null,
+    /** The person's model preferences: a new chat opens on their start ([ModelPreferences.startMode]); null, on the catalog's default. */
+    private val preferences: StateFlow<ModelPreferences>? = null,
+    /** A new chat's first message went with this mode: it is the session's start. */
+    private val onStarted: (Mode) -> Unit = {},
+    /** Who this conversation is with, for `message_sent`; null where that isn't known. */
+    private val address: () -> ChatAddress? = { null },
+    /** Where its analytics go: [Analytics], or a test's list. */
+    private val record: (AnalyticsEvent) -> Unit = Analytics::record,
+    private val errorShown: (ErrorArea, ErrorCode) -> Unit = Analytics::errorShown,
+    private val initialRead: suspend () -> Pair<Bootstrap, MessagesPage>? = { null },
+    /** Group tool calls ([ToolSections]), as the phone's Appearance says; null keeps every call a row of its own. */
+    private val grouped: StateFlow<Boolean>? = null,
+    /**
+     * Whether the computer sends `message.partial` (health's `capabilities.messagePartials`): a
+     * message that missed a delta then waits [MessageStream.PARTIAL_GRACE_MS] for one before
+     * history is read; without, history is read at once.
+     */
+    private val partials: () -> Boolean = { false },
 ) {
     /**
-     * A send on its way: the person's [text], its pictures inline and its
-     * [files] for the workspace; [wire] is the text that goes, naming the
-     * files ([WorkspaceUploads.text]), and the one drawn, so the message
-     * reads the same before and after the computer has it.
+     * A send on its way: the person's [text], its pictures and its [files].
+     * To a computer that takes attachments every one goes as one
+     * ([attachments]); to an older one the pictures go inline and the files
+     * into the workspace, and [wire] is the text that goes, naming the files
+     * ([WorkspaceUploads.text]), and the one drawn, so the message reads the
+     * same before and after the computer has it.
      */
     private class Outgoing(
         val id: String,
         val text: String,
-        val images: List<Block.Image>,
-        val files: List<OutgoingFile> = emptyList(),
+        /** Fewer once a picture is taken out on its way ([removePicture]). */
+        var images: List<Block.Image>,
+        var files: List<OutgoingFile> = emptyList(),
+        /** [images]' own files, one each in their order, where they came from the composer. */
+        var pictureFiles: List<OutgoingFile> = emptyList(),
+        /** A tool the agent runs before it reads this (a skill's `read_skill`). */
+        var toolRequest: ToolRequest? = null,
+        /** New work's first words as one of the computer's skills: it asks for that skill once the agent made offers it ([skillRequested]). */
+        var skill: String? = null,
+        /** A voice call's words ([sendAs]). */
+        val voice: Boolean = false,
         var accepted: Boolean = false,
         var failure: Problem? = null,
+        /** [failure] was the computer's or the link's for now (a 5xx, no answer): it goes again on the next (re)connect. */
+        var retryable: Boolean = false,
+        val sentAt: Long,
+        /**
+         * Photos still being read (iOS's held previews): drawn from their
+         * thumbnails after [images], and nothing goes until [prepared] has
+         * them; null once it has.
+         */
+        waiting: List<PendingPicture>? = null,
+        /** A Gen UI action's result the computer tells the agent itself: drawn until its copy comes, never sent from here. */
+        val action: GenUiActionResult? = null,
     ) {
-        val wire: String = WorkspaceUploads.text(text, files)
+        var waiting: List<PendingPicture>? = waiting
+            set(value) {
+                field = value
+                thumbnails = drawn(value)
+            }
+        /** [waiting]'s thumbnails as the bubble draws them. */
+        var thumbnails: List<Block.Image> = drawn(waiting)
+            private set
+
+        private fun drawn(pictures: List<PendingPicture>?) =
+            pictures.orEmpty().map { Block.Image("image/jpeg", Base64.getEncoder().encodeToString(it.thumbnail)) }
     }
 
     private val _state = MutableStateFlow(
@@ -167,7 +277,7 @@ class Conversation(
             loaded = newTask != null,
             draft = initialDraft,
             knownTitle = knownTitle,
-            newWork = newTask?.let { NewWork(initialChoice) },
+            newWork = newTask?.let { NewWork(initialChoice.takeIf { makesBots || it.kind != WorkKind.Bot } ?: WorkChoice(), bots = makesBots) },
             // New work opens with the keyboard up, in its composer (iOS's focus with the push).
             composerFocus = newTask?.let { ComposerFocus(1, initialDraft.length) },
         ),
@@ -175,11 +285,33 @@ class Conversation(
     val state: StateFlow<ConversationState> = _state.asStateFlow()
 
     private var snapshot = _state.value
-    private val builder = ConversationRowBuilder(typesetter = typesetter)
+    private val builder = ConversationRowBuilder(typesetter = typesetter).apply {
+        references = this@Conversation.references?.references?.value
+        named = this@Conversation.references?.let { reader -> reader::read }
+        pages = this@Conversation.references?.let { reader -> reader::readArtifacts }
+        hasPage = hasSettingsPage
+        here = this@Conversation.here
+    }
     private val runs = ArrayList<Pair<String, MutableList<String>>>()
-    /** Each run's status and start as last read, so it is kept as it came. */
-    private val runInfo = HashMap<String, Pair<String, Long?>>()
+    /** Each run's status, start and end as last read, so it is kept as it came. */
+    private val runInfo = HashMap<String, RunInfo>()
+    /** Finished turns opened on their work ([toggleTurn]). */
+    private val expanded = HashSet<String>()
+    /** Turns shown before they ended: one that then ends was watched to its end. */
+    private val unended = HashSet<String>()
+    /** Turns watched to their end, which keep their rows under Group tool calls until folded ([TurnFold]'s quiet). */
+    private val settling = HashSet<String>()
+    /** The tool sections seen ending, by key: they stay ended ([ToolSections]). */
+    private val sectionsEnded = HashSet<String>()
+    /** A person's long messages opened past their first lines ([toggleMessage]), by row key. */
+    private val opened = HashSet<String>()
     private val messages = HashMap<String, Message>()
+    /**
+     * Each message against its stream ([MessageStream]): the `seq` its copy holds, the deltas held
+     * past a gap, a finished run, a deletion. The copy shown is [messages]'; a message with no entry
+     * is one read from history or kept, a copy without `seq`.
+     */
+    private val streams = HashMap<String, MessageStream>()
     private val pending = ArrayList<String>()
     private val outgoing = ArrayList<Outgoing>()
     private var agent: AgentInfo? = null
@@ -187,6 +319,8 @@ class Conversation(
     private var picked: Mode? = null
     private var catalog: ModeCatalog? = null
     private var catalogRead: Deferred<ModeCatalog>? = null
+    /** A new chat until its first message is in: unpicked, it opens on the person's start rather than the catalog's default. */
+    private var starting = newTask != null
     private var activeRunStartedAt: Long? = null
     /** A run is going: from `run.started` until it finishes or the agent goes idle. */
     private var running = false
@@ -198,11 +332,19 @@ class Conversation(
     private var reading: Job? = null
     private var olderReading: Job? = null
     private var questionReading: Job? = null
+    /** Questions answered while this was open, as the computer took them: they settle in their turn before history says so. */
+    private val answered = HashMap<String, Question>()
     private var pumping: Job? = null
+
+    /** The send [pump] is writing now. */
+    private var writing: String? = null
+
+    /** Each outgoing picture's way to the computer, for the ring on its tile. */
+    val uploads = UploadBoard()
     private var creating: Deferred<Unit>? = null
-    private var choice = initialChoice
-    /** The first send is making the new work: the choice is fixed and another send waits. */
-    private var making = false
+    private var choice = initialChoice.takeIf { makesBots || it.kind != WorkKind.Bot } ?: WorkChoice()
+    /** A first message is in: the new work's choice is fixed. */
+    private var locked = false
     /** Events that came while history was read, applied after it. */
     private var held: MutableList<ConversationSignal.Event>? = null
 
@@ -219,11 +361,44 @@ class Conversation(
         following = scope.launch(lane) {
             // The picker's choices; a failure here is asked again when a send needs the default.
             launch { try { readCatalog() } catch (e: CancellationException) { throw e } catch (_: Exception) {} }
-            if (created) reload()
+            // A title or name read, or a conversation renamed: the rows that name it read it so.
+            references?.let { reader ->
+                launch {
+                    reader.references.collect { now ->
+                        if (builder.references !== now) {
+                            builder.references = now
+                            publish()
+                        }
+                    }
+                }
+            }
+            // Preferences changed on another device: an unpicked new chat follows them.
+            preferences?.let { flow -> launch { flow.collect { if (adoptStartMode()) publish() } } }
+            // Group tool calls turned on or off: the rows follow at once.
+            grouped?.let { flow -> launch { flow.drop(1).collect { publish() } } }
+            if (created) reload() else readSkills()
             signals.collect { signal ->
-                if (!created) return@collect
+                // The computer's models changed, or may have while away: the pickers read them again.
+                if (signal == ConversationSignal.Resync || (signal as? ConversationSignal.Event)?.type == "config.updated") rereadCatalog()
+                if (!created) {
+                    // A new chat offers the computer's skills: changed, or maybe while away, they are read again.
+                    if (signal == ConversationSignal.Resync || (signal as? ConversationSignal.Event)?.type == SKILLS_UPDATED) readSkills()
+                    return@collect
+                }
                 when (signal) {
-                    ConversationSignal.Resync -> reload()
+                    ConversationSignal.Resync -> {
+                        // Some were lost: not current again until the read is in.
+                        publish { it.copy(synced = false) }
+                        reload()
+                        // Refused for now (a daemon draining to restart answers 503) or
+                        // unanswered: they go again, under the same ids, now it is back.
+                        val again = outgoing.filter { it.retryable && it.failure != null && !it.accepted }
+                        if (again.isNotEmpty()) {
+                            again.forEach { it.failure = null; it.retryable = false }
+                            publish()
+                            pump()
+                        }
+                    }
                     is ConversationSignal.Event -> held?.add(signal) ?: receive(signal)
                 }
             }
@@ -248,8 +423,10 @@ class Conversation(
                 olderReading?.cancel()
                 questionReading?.cancel()
                 reconciling?.cancel()
+                skillsReading?.cancel()
                 held = null
-                publish { it.copy(syncing = false, loadingOlder = false) }
+                // No longer following its events: not current until it reads again.
+                publish { it.copy(syncing = false, synced = false, loadingOlder = false) }
             }
         }
     }
@@ -275,6 +452,7 @@ class Conversation(
             olderReading?.cancel()
             questionReading?.cancel()
             reconciling?.cancel()
+            skillsReading?.cancel()
         }
     }
 
@@ -292,6 +470,9 @@ class Conversation(
     /** The kept history has been read from [keeper], or there was none to read. */
     private var restored = false
 
+    /** What was restored was kept by a build that didn't check messages: the next history read is whole. */
+    private var unchecked = false
+
     /**
      * Catches up with the agent. The first read starts from what this phone
      * kept, shown as soon as the disk answers; then the agent is asked only
@@ -307,7 +488,10 @@ class Conversation(
             publish { it.copy(syncing = true) }
             try {
                 // Their own scope: a failed read is this read's failure, not the conversation's.
-                val (start, read) = coroutineScope {
+                val prepared = initialRead()
+                val (start, read) = if (prepared != null) {
+                    prepared.first to HistoryRead(prepared.second.runs, prepared.second.hasMore, null)
+                } else coroutineScope {
                     val bootstrap = async { api.bootstrap(agentId) }
                     val messages = async { readHistory() }
                     bootstrap.await() to messages.await()
@@ -319,8 +503,22 @@ class Conversation(
                 val events = held.orEmpty()
                 held = null
                 events.forEach(::receive)
-                publish { it.copy(loaded = true, syncing = false, error = describe(e)) }
+                // Kept rows show over a failed read; only an empty chat says it.
+                if (_state.value.rows.isEmpty()) errorShown(ErrorArea.ConversationLoad, AnalyticsReasons.error(e))
+                publish { it.copy(loaded = true, syncing = false, synced = false, error = describe(e)) }
             }
+        }
+    }
+
+    /**
+     * Someone needs it current (a voice call's read): a history read that failed is asked for again now, rather than
+     * at the next resync. One on its way, or one that went, is left alone.
+     */
+    fun catchUp() {
+        scope.launch(lane) {
+            if (!created || closed || !observing || reading?.isActive == true) return@launch
+            if (snapshot.synced || snapshot.error == null) return@launch
+            reload()
         }
     }
 
@@ -330,11 +528,15 @@ class Conversation(
     /**
      * The last message of the newest run that has finished, where a catch-up
      * starts (API.md `after`). The newest run may still be going, so it is
-     * read whole again unless it is known to have finished.
+     * read whole again unless it is known to have finished. Only an ID the
+     * computer knows ([Message.serverId]) anchors: past a placeholder it sent
+     * with none, the last one before it; with none at all, a whole read.
      */
     private fun anchor(): String? {
-        val finished = if (running || runInfo[runs.lastOrNull()?.first]?.first == "running") runs.dropLast(1) else runs
-        return finished.lastOrNull { it.second.isNotEmpty() }?.second?.last()
+        if (unchecked || rereadWhole) return null
+        val going = lastTurn()?.takeIf { running || runInfo[it]?.status == "running" }
+        val finished = if (going != null) runs.subList(0, runs.indexOfFirst { it.first == going }) else runs
+        return finished.asReversed().firstNotNullOfOrNull { run -> run.second.asReversed().firstNotNullOfOrNull { messages[it]?.serverId } }
     }
 
     private suspend fun readHistory(): HistoryRead {
@@ -352,7 +554,7 @@ class Conversation(
             // A daemon that ignored `after` sent the newest page, anchor and all: that is a whole read.
             if (page.runs.any { run -> run.messages.any { it.id == anchor } }) return HistoryRead(page.runs, page.hasMore, null)
             runs += page.runs
-            val last = page.runs.lastOrNull { it.messages.isNotEmpty() }?.messages?.last()?.id
+            val last = page.runs.asReversed().firstNotNullOfOrNull { run -> run.messages.asReversed().firstNotNullOfOrNull { it.serverId } }
             if (!page.hasMore || last == null) return HistoryRead(runs, snapshot.hasMore, anchor)
             after = last
         }
@@ -375,6 +577,7 @@ class Conversation(
         kept ?: return
         // Something came in while the disk was read: that is newer than what was kept.
         if (runs.isNotEmpty() || pending.isNotEmpty()) return
+        unchecked = !kept.checked
         for (run in kept.runs) putRun(run)
         for (message in kept.pending) {
             messages[message.id] = message
@@ -382,16 +585,92 @@ class Conversation(
         }
         agent = agent ?: kept.agent
         mode = picked ?: mode ?: kept.mode
-        publish { it.copy(loaded = true, hasMore = kept.hasMore) }
+        publish { it.copy(loaded = true, hasMore = kept.hasMore, commands = kept.slashCommands ?: it.commands, syncedAt = kept.syncedAt ?: it.syncedAt) }
+    }
+
+    /**
+     * Messages read from history, as `MessageStream` takes them: a whole copy without `seq`, and a
+     * finished run's settled. One deleted since stays deleted: its `message.created` comes after.
+     */
+    private fun followHistory(read: List<Run>) {
+        for (run in read) {
+            val finished = run.status != "running"
+            for (message in run.messages) {
+                if (message.localId) continue
+                val after = follow(message.id, MessageStream.Event.Updated(message, seq = null))
+                if (after is MessageStream.Deleted) forget(message.id)
+                else if (finished) follow(message.id, MessageStream.Event.RunFinished)
+            }
+        }
+    }
+
+    /**
+     * [event] for [id]'s stream; the copy it leaves is the one shown. A message with no stream yet
+     * starts from the copy shown, which came without `seq`.
+     */
+    private fun follow(id: String, event: MessageStream.Event): MessageStream {
+        val shown = messages[id]
+        val before = when (val stream = streams[id]) {
+            null -> shown?.let { MessageStream.Live(it, applied = null) }
+            is MessageStream.Live -> stream.copy(message = shown ?: stream.message)
+            is MessageStream.Settled -> stream.copy(message = shown ?: stream.message)
+            MessageStream.Deleted -> stream
+        }
+        val after = MessageStream.reduce(before, event, now())
+        streams[id] = after
+        after.message?.let { messages[id] = it }
+        return after
+    }
+
+    /** [id] leaves the conversation. */
+    private fun forget(id: String) {
+        messages.remove(id)
+        pending.remove(id)
+        runs.forEach { it.second.remove(id) }
+    }
+
+    private var rereading: Job? = null
+
+    /** A dirty message is being read again: the read is whole, so it holds that message whatever run it is in. */
+    private var rereadWhole = false
+
+    /**
+     * A message whose copy stopped fitting is read from history once that is due
+     * ([MessageStream.rereadDue]): its run finished first, or no partial mended it within the
+     * grace, or at once where the computer sends none.
+     */
+    private fun rereadWhenDue() {
+        val dirty = streams.values.mapNotNull { stream ->
+            when (stream) {
+                is MessageStream.Settled -> if (stream.dirty) 0L else null
+                is MessageStream.Live -> stream.dirtySince
+                MessageStream.Deleted -> null
+            }
+        }
+        if (dirty.isEmpty()) return
+        if (!partials() || streams.values.any { MessageStream.rereadDue(it, now()) }) {
+            rereadWhole = true
+            return reconcileSoon()
+        }
+        if (rereading?.isActive == true) return
+        val wait = dirty.min() + MessageStream.PARTIAL_GRACE_MS - now()
+        rereading = scope.launch(lane) {
+            delay(wait.coerceAtLeast(0))
+            rereadWhenDue()
+        }
     }
 
     private fun putRun(run: Run) {
         runs += run.id to run.messages.mapTo(ArrayList()) { it.id }
-        runInfo[run.id] = run.status to run.startedAt
+        runInfo[run.id] = RunInfo.of(run)
         run.messages.forEach { messages[it.id] = it }
     }
 
     private fun adopt(start: Bootstrap, read: HistoryRead) {
+        if (read.anchor == null) {
+            unchecked = false
+            rereadWhole = false
+        }
         agent = start.agent
         mode = picked ?: start.draft?.mode ?: start.mode ?: mode
         start.draft?.let { adoptDraft(it) }
@@ -407,7 +686,7 @@ class Conversation(
                     val came = run.messages.map { it.id }
                     known.second.retainAll { it !in came }
                     known.second += came
-                    runInfo[run.id] = run.status to run.startedAt
+                    runInfo[run.id] = RunInfo.of(run)
                     run.messages.forEach { messages[it.id] = it }
                 }
             }
@@ -418,19 +697,25 @@ class Conversation(
             runInfo.clear()
             messages.clear()
             read.runs.forEach(::putRun)
+            // Gone from history: forgotten, except what was deleted, which stays deleted.
+            streams.entries.removeAll { (id, stream) -> stream !is MessageStream.Deleted && id !in messages }
         }
+        followHistory(read.runs)
         pending.clear()
         for (message in start.pending) {
             messages[message.id] = message
             pending += message.id
         }
+        outgoing.filter { it.id in messages }.forEach { uploads.clear(it.id) }
         outgoing.removeAll { it.id in messages }
         running = start.agent.isWorking
-        activeRunStartedAt = runs.lastOrNull()?.first?.let(runInfo::get)?.takeIf { start.agent.isWorking && it.first == "running" }?.second
+        activeRunStartedAt = lastTurn()?.let(runInfo::get)?.takeIf { start.agent.isWorking && it.status == "running" }?.startedAt
+        // Before what came while reading, which is newer.
+        snapshot = snapshot.copy(context = start.context)
         val events = held.orEmpty()
         held = null
         events.forEach(::receive)
-        publish { it.copy(loaded = true, syncing = false, hasMore = read.hasMore, error = null) }
+        publish { it.copy(loaded = true, syncing = false, synced = true, syncedAt = now(), hasMore = read.hasMore, error = null, commands = start.slashCommands ?: it.commands) }
         if (start.agent.pendingQuestionId != null) readQuestion() else publish { it.copy(question = null) }
         if (visible) markRead()
         keepSoon()
@@ -453,13 +738,17 @@ class Conversation(
         val newest = runs.takeLast(KeptConversation.KEPT_RUNS)
         val kept = KeptConversation(
             runs = newest.map { (id, ids) ->
-                val (status, startedAt) = runInfo[id] ?: ("completed" to null)
-                Run(id, status, startedAt, ids.mapNotNull(messages::get))
+                val info = runInfo[id] ?: RunInfo("completed", null)
+                Run(id, info.status, info.startedAt, ids.mapNotNull(messages::get), info.endedAt, info.reason, info.standalone)
             },
             pending = pending.mapNotNull(messages::get),
             hasMore = snapshot.hasMore || newest.size < runs.size,
             agent = agent,
             mode = mode,
+            slashCommands = snapshot.commands,
+            // Kept unchecked until the whole read has come, so a failed one is tried again next open.
+            checked = !unchecked,
+            syncedAt = snapshot.syncedAt,
         )
         try {
             withContext(disk + NonCancellable) { keeper.write(kept.json()) }
@@ -482,8 +771,9 @@ class Conversation(
                     val known = runs.mapTo(HashSet()) { it.first }
                     val older = page.runs.filter { it.id !in known }
                     runs.addAll(0, older.map { run -> run.id to run.messages.mapTo(ArrayList()) { it.id } })
-                    older.forEach { run -> runInfo[run.id] = run.status to run.startedAt }
+                    older.forEach { run -> runInfo[run.id] = RunInfo.of(run) }
                     older.forEach { run -> run.messages.forEach { messages[it.id] = it } }
+                    followHistory(older)
                 }
                 publish { it.copy(loadingOlder = false, hasMore = page.hasMore) }
                 keepSoon()
@@ -507,7 +797,7 @@ class Conversation(
             } catch (_: Exception) {
                 return@launch
             }
-            publish { it.copy(question = question?.takeIf { q -> q.status == "pending" }) }
+            publish { it.copy(question = question?.takeIf { q -> q.status == "pending" }, answerFailure = null) }
         }
     }
 
@@ -516,59 +806,78 @@ class Conversation(
     private fun receive(event: ConversationSignal.Event) {
         val payload = event.payload
         when (event.type) {
-            "message.created", "message.updated" -> {
-                val message = Message.parse(payload["message"]) ?: return
-                messages[message.id] = message
+            "message.created", "message.updated", "message.partial" -> {
+                // One that fails the protocol's check is its placeholder; one with no ID to place it by comes with history.
+                val message = Message.decode(payload["message"], "").takeIf { it.id.isNotEmpty() } ?: return reconcileSoon()
+                val seq = payload["seq"].num?.toInt()
+                val after = follow(message.id, when (event.type) {
+                    "message.created" -> MessageStream.Event.Created(message)
+                    "message.updated" -> MessageStream.Event.Updated(message, seq)
+                    else -> MessageStream.Event.Partial(message, seq ?: return)
+                })
+                // Deleted: it stays gone until its own `message.created`.
+                if (after is MessageStream.Deleted) return
                 outgoing.removeAll { it.id == message.id }
+                uploads.clear(message.id)
                 val runId = payload["runId"].str
                 if (runId != null) place(message.id, runId)
                 else if (message.id !in pending && runs.none { message.id in it.second }) pending += message.id
+                rereadWhenDue()
             }
             "message.delta" -> {
                 val id = payload["messageId"].str ?: return
                 val index = payload["blockIndex"].num?.toInt() ?: return
                 val append = payload["append"].str ?: return
-                val message = messages[id]
-                val grown = message?.let { grow(it, index, payload["offset"].num?.toInt(), append) }
-                if (grown == null) {
-                    reconcileSoon()
+                val offset = payload["offset"].num?.toInt() ?: return
+                // A placeholder has no blocks to grow: the message's update is checked again.
+                if (messages[id]?.undisplayable != null) return
+                val before = streams[id]
+                val shown = messages[id]
+                val after = follow(id, MessageStream.Event.Delta(MessageDelta(id, index, offset, append, payload["seq"].num?.toInt(), payload["firstSeq"].num?.toInt())))
+                val grown = after.message
+                if (after !is MessageStream.Live || grown == null || grown === shown) {
+                    rereadWhenDue()
                     return
                 }
-                messages[id] = grown
                 val placed = payload["runId"].str?.let { place(id, it) } == true
-                // Words for a block that already streams in its row go to that row alone: no new state.
-                if (!placed && builder.grow(grown, index)) {
+                // This delta alone, on its block: words for a block that already streams in its row go to that row alone, no new state.
+                val alone = (before as? MessageStream.Live)?.buffered.isNullOrEmpty()
+                if (!placed && alone && builder.grow(grown, index)) {
                     keepSoon()
                     return
                 }
             }
             "message.deleted" -> {
                 val id = payload["messageId"].str ?: return
-                messages.remove(id)
-                pending.remove(id)
-                runs.forEach { it.second.remove(id) }
+                follow(id, MessageStream.Event.Deleted)
+                forget(id)
             }
             "run.started" -> {
                 val run = payload["run"].obj ?: return
-                runs.lastOrNull()?.first?.let { last -> runInfo[last]?.let { runInfo[last] = "completed" to it.second } }
+                lastTurn()?.let { last -> runInfo[last]?.let { runInfo[last] = it.copy(status = "completed") } }
                 accept(payload["acceptedMessageIds"].strings(), run["id"].str ?: return)
                 activeRunStartedAt = run["startedAt"].long
                 running = true
-                runInfo[run["id"].str!!] = "running" to run["startedAt"].long
+                runInfo[run["id"].str!!] = RunInfo.of(run, "running")
             }
             "run.boundary" -> {
                 val run = payload["startedRun"].obj ?: return
-                runs.lastOrNull()?.first?.let { last -> runInfo[last]?.let { runInfo[last] = "completed" to it.second } }
+                // The steered run ended: when, and why.
+                finish(payload["finishedRun"].obj)?.let(::settle)
                 accept(payload["acceptedMessageIds"].strings(), run["id"].str ?: return)
                 activeRunStartedAt = run["startedAt"].long
                 running = true
-                runInfo[run["id"].str!!] = "running" to run["startedAt"].long
+                runInfo[run["id"].str!!] = RunInfo.of(run, "running")
             }
             "run.finished" -> {
-                runs.lastOrNull()?.first?.let { last -> runInfo[last] = "completed" to runInfo[last]?.second }
-                activeRunStartedAt = null
-                running = false
-                agent = agent?.copy(status = "idle")
+                val run = payload["run"].obj
+                finish(run)?.let(::settle)
+                // A standalone run was stored finished, beside any turn going on, which goes on.
+                if (run?.let(Run::standalone) != true) {
+                    activeRunStartedAt = null
+                    running = false
+                    agent = agent?.copy(status = "idle")
+                }
                 if (visible) markRead()
             }
             "agent.updated" -> {
@@ -581,19 +890,40 @@ class Conversation(
                 }
                 if ("pendingQuestionId" in changes) {
                     val now = changes["pendingQuestionId"].str
-                    if (now == null) publish { it.copy(question = null) } else if (now != before) readQuestion()
+                    // One whose answer is on its way stays until the answer settles it.
+                    if (now == null) { if (!snapshot.answering) publish { it.copy(question = null) } } else if (now != before) readQuestion()
                 }
             }
             "question.created" -> {
                 val question = Question.parse(payload["question"]) ?: return
-                publish { it.copy(question = question.takeIf { q -> q.status == "pending" }) }
+                publish { it.copy(question = question.takeIf { q -> q.status == "pending" }, answerFailure = null) }
             }
             "question.updated" -> {
                 val id = payload["questionId"].str ?: return
-                val status = payload["changes"].obj?.get("status").str
-                if (snapshot.question?.id == id && status != null && status != "pending") publish { it.copy(question = null) }
+                val changes = payload["changes"].obj
+                val status = changes?.get("status").str
+                val current = snapshot.question
+                if (current?.id == id && status != null && status != "pending") {
+                    // Answered here or elsewhere: it settles in its turn, as answered.
+                    if (status == "answered") answered[id] = current.copy(status = status, answers = changes?.get("answers").obj?.let(Question::answersOf) ?: current.answers)
+                    publish { it.copy(question = null) }
+                }
             }
             "agent.draft.updated" -> Draft.parse(payload["draft"])?.let(::adoptDraft)
+            "agent.context.updated" -> {
+                // A whole replacement; null clears it (a fresh conversation). Only the meter moves: no rows to derive.
+                val value = payload["context"] ?: return
+                val context = if (value is kotlinx.serialization.json.JsonNull) null else ContextMeasurement.parse(value) ?: return
+                if (context == snapshot.context) return
+                snapshot = snapshot.copy(context = context)
+                _state.value = snapshot
+                return
+            }
+            // The whole catalog, which replaces what was known.
+            "agent.slash_commands.updated" -> {
+                val commands = SlashCommand.parseAll(payload["slashCommands"]) ?: return
+                publish { it.copy(commands = commands) }
+            }
             else -> return
         }
         publish()
@@ -601,6 +931,36 @@ class Conversation(
     }
 
     private fun kotlinx.serialization.json.JsonElement?.strings(): List<String> = arr.orEmpty().mapNotNull { it.str }
+
+    /** A run ended, as [run] says, else the newest one: no longer running. Its ID. */
+    private fun finish(run: JsonObject?): String? {
+        val id = run?.get("id").str ?: lastTurn() ?: return null
+        runInfo[id] = run?.let { RunInfo.of(it, "completed") } ?: runInfo[id]?.copy(status = "completed") ?: RunInfo("completed", null)
+        return id
+    }
+
+    /** [runId] finished: its messages take no more deltas or partials, and one left dirty is read again. */
+    private fun settle(runId: String) {
+        runs.firstOrNull { it.first == runId }?.second?.toList()?.forEach { follow(it, MessageStream.Event.RunFinished) }
+        rereadWhenDue()
+    }
+
+    /** Opens a finished turn on its work, or folds it again. */
+    fun toggleTurn(turn: String) {
+        scope.launch(lane) {
+            // A turn watched to its end folds first; after that it opens and folds as any.
+            if (!(grouped?.value == true && settling.remove(turn)) && !expanded.remove(turn)) expanded += turn
+            publish()
+        }
+    }
+
+    /** Opens a person's long message whole, or cuts it back to its first lines, by its row's key. */
+    fun toggleMessage(key: String) {
+        scope.launch(lane) {
+            if (!opened.remove(key)) opened += key
+            publish()
+        }
+    }
 
     /** Puts the message in its run; true when that moved it. */
     private fun place(messageId: String, runId: String): Boolean {
@@ -639,20 +999,23 @@ class Conversation(
     // Sending
 
     /**
-     * Draws the message at once and delivers it. False when there is nothing
-     * to send, and on a new chat's first send, which waits in the composer
-     * while the task or bot is made ([startWork]).
+     * Draws the message at once and delivers it; false when there is nothing
+     * to send. A new chat's messages go once its task or bot is made
+     * ([ensureCreated], in [pump]); the first fixes what it will be. A new
+     * chat's first words that are `/skill args`, one of the computer's
+     * skills it offers, go as a skill does in a chat ([runCommand]): `/name
+     * args`, asking for `read_skill` once the agent made offers it
+     * ([skillRequested]).
      */
     fun send(text: String, images: List<Block.Image> = emptyList()): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty() && images.isEmpty()) return false
-        if (!created) {
-            startWork(ConversationApi.clientId(), trimmed, emptyList()) { images }
-            return false
-        }
         val id = ConversationApi.clientId()
         scope.launch(lane) {
-            outgoing += Outgoing(id, trimmed, images)
+            val skill = if (!created && outgoing.isEmpty() && images.isEmpty()) SlashCommands.invocation(trimmed, snapshot.commands) else null
+            val words = skill?.let { skillText(it.command.name, it.arguments) } ?: trimmed
+            if (!created) locked = true
+            queue(Outgoing(id, words, images, skill = skill?.command?.name, sentAt = now()))
             setDraftNow("")
             publish()
             pump()
@@ -661,26 +1024,51 @@ class Conversation(
     }
 
     /**
+     * A voice call's send (iOS's `send(id:text:)`): [text] exactly as given,
+     * under the caller's [id], delivered in order with the composer's. The
+     * composer's draft is left as it is. A new chat's first message makes its
+     * task or bot, as the composer's does. False for an [id] this
+     * conversation already has, which goes only once.
+     */
+    suspend fun sendAs(id: String, text: String): Boolean = withContext(lane) {
+        if (closed || text.isBlank()) return@withContext false
+        if (outgoing.any { it.id == id } || id in messages) return@withContext false
+        if (!created) locked = true
+        queue(Outgoing(id, text, emptyList(), voice = true, sentAt = now()))
+        publish()
+        pump()
+        true
+    }
+
+    /** The newest run that is a turn, which may still be going: a standalone run ([Run.standalone]) is none. */
+    private fun lastTurn(): String? = runs.lastOrNull { runInfo[it.first]?.standalone != true }?.first
+
+    /** Whether [id] is a message here already: one of this phone's sends, or one the computer has. */
+    suspend fun has(id: String): Boolean = withContext(lane) { outgoing.any { it.id == id } || id in messages }
+
+    /**
      * [send] with [attachments] (staged copies on this phone): pictures the
      * model reads go inline, read in order with the sends around it; the
      * rest are written into the agent's workspace before the message goes
      * ([WorkspaceUploads]). Pictures that can't be read send nothing: the
      * words go back to an empty composer and an alert says why.
+     *
+     * [pending] are photos still being read (iOS b03dd48cc): the message is
+     * drawn at once with their thumbnails under rings and waits, [PendingPicture.READS]
+     * read at a time, until all are in ([prepared]); it then goes with them
+     * after [attachments], in the order they were picked.
      */
     fun send(
         text: String,
         attachments: List<AttachmentPreview>,
+        pending: List<PendingPicture> = emptyList(),
         readPictures: (List<File>) -> List<Block.Image> = InlinePictures::read,
     ): Boolean {
-        if (attachments.isEmpty()) return send(text)
+        if (attachments.isEmpty() && pending.isEmpty()) return send(text)
         val trimmed = text.trim()
         val id = ConversationApi.clientId()
         val (inline, files) = WorkspaceUploads.split(id, attachments)
         val pictures = inline.map { WorkspaceUploads.localFile(it.uri) }
-        if (!created) {
-            startWork(id, trimmed, files) { if (pictures.isEmpty()) emptyList() else readPictures(pictures) }
-            return false
-        }
         scope.launch(lane) {
             val images = try {
                 if (pictures.isEmpty()) emptyList() else readPictures(pictures)
@@ -690,54 +1078,125 @@ class Conversation(
                 publish { it.copy(draftArrivals = it.draftArrivals + if (restore) 1 else 0, alert = Problem.PicturesUnreadable) }
                 return@launch
             }
-            outgoing += Outgoing(id, trimmed, images, files)
+            if (!created) locked = true
+            queue(Outgoing(id, trimmed, images, files, pictureFiles(inline), sentAt = now(), waiting = pending.takeIf { it.isNotEmpty() }))
             setDraftNow("")
             publish()
-            pump()
+            if (pending.isEmpty()) pump() else read(id, attachments.size, pending, readPictures)
         }
         return true
     }
 
-    /**
-     * A new chat's first send (iOS's NewTask): the task or bot is made as
-     * chosen, once, and only then does the message go, the composer giving
-     * up its words and pictures ([ConversationState.taken]). Until then they
-     * stay in the composer, and a refusal leaves them there and says why. A
-     * send while it is being made is dropped, as the button can't send then.
-     */
-    private fun startWork(id: String, text: String, files: List<OutgoingFile>, pictures: () -> List<Block.Image>) {
-        scope.launch(lane) {
-            if (created || making) return@launch
-            val images = try {
-                pictures()
-            } catch (e: Exception) {
-                publish { it.copy(alert = Problem.PicturesUnreadable) }
-                return@launch
+    /** Reads message [id]'s [pending] photos, a few at once, and hands them to [prepared] in their order. */
+    private fun read(id: String, first: Int, pending: List<PendingPicture>, readPictures: (List<File>) -> List<Block.Image>) {
+        scope.launch(io) {
+            val gate = Semaphore(PendingPicture.READS)
+            val read = coroutineScope {
+                pending.map { picture ->
+                    async {
+                        gate.withPermit {
+                            picture to try {
+                                picture.read()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                null
+                            }
+                        }
+                    }
+                }.awaitAll()
             }
-            val kind = choice.kind
-            making = true
-            publish()
-            try {
-                ensureCreated()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                making = false
-                publish { it.copy(workFailure = WorkFailure(kind, describe(e))) }
-                return@launch
-            }
-            making = false
-            outgoing += Outgoing(id, text, images, files)
-            setDraftNow("")
-            publish { it.copy(taken = ComposerTaken((it.taken?.serial ?: 0) + 1, text)) }
-            pump()
+            withContext(lane) { prepared(id, first, read, readPictures) }
         }
     }
 
-    /** A new chat's Task or Bot and name, as picked; fixed once its first send is making it. */
+    /**
+     * The photos a waiting send waited for, read (null for one that
+     * couldn't be): those still in it are added after its pictures and
+     * files, and it goes. One that couldn't be read is left out and an
+     * alert says so; a message left with nothing is taken back.
+     */
+    private fun prepared(
+        id: String,
+        first: Int,
+        read: List<Pair<PendingPicture, AttachmentPreview?>>,
+        readPictures: (List<File>) -> List<Block.Image>,
+    ) {
+        val send = outgoing.firstOrNull { it.id == id } ?: return
+        val waiting = send.waiting ?: return
+        send.waiting = null
+        val still = read.filter { (picture, _) -> picture in waiting }
+        val kept = still.mapNotNull { it.second }
+        val unreadable = kept.size < still.size
+        // The thumbnails' rings; the pictures' own start again under their keys.
+        uploads.clear(id)
+        try {
+            val (inline, files) = WorkspaceUploads.split(id, kept, first)
+            if (inline.isNotEmpty()) send.images = send.images + readPictures(inline.map { WorkspaceUploads.localFile(it.uri) })
+            send.pictureFiles = send.pictureFiles + pictureFiles(inline)
+            send.files = send.files + files
+        } catch (e: Exception) {
+            send.failure = Problem.PicturesUnreadable
+            publish()
+            return
+        }
+        if (send.text.isEmpty() && send.images.isEmpty() && send.files.isEmpty() && send.toolRequest == null) outgoing.remove(send)
+        publish { if (unreadable) it.copy(alert = Problem.PicturesUnreadable) else it }
+        pump()
+    }
+
+    /**
+     * Runs a slash command as desktop does: a skill goes as the person's
+     * message, `/name` and its arguments, asking the agent to read the skill
+     * first (`read_skill`, desktop aa8a2529); any other command runs on the
+     * module that offers it, under the composer's mode, and what it does
+     * comes as events. Its words are never sent as a message otherwise. The
+     * draft that ran it is cleared; a refusal says why
+     * ([Problem.CommandGone], [Problem.CommandBusy]).
+     */
+    fun runCommand(name: String, arguments: String?): Boolean {
+        if (!created) return false
+        scope.launch(lane) {
+            val command = snapshot.commands.firstOrNull { it.name == name }
+            if (command == null) {
+                publish { it.copy(alert = Problem.CommandGone(name)) }
+                return@launch
+            }
+            val given = arguments?.trim()?.takeIf { it.isNotEmpty() && command.hasArguments }
+            setDraftNow("")
+            if (command.isSkill) {
+                queue(Outgoing(ConversationApi.clientId(), skillText(name, given), emptyList(), toolRequest = skillRequest(name), sentAt = now()))
+                publish()
+                pump()
+                return@launch
+            }
+            publish()
+            try {
+                val mode = sendingMode() ?: throw IllegalStateException("No model is set up on this computer.")
+                val answer = withRetries { api.invokeCommand(agentId, name, given, mode) }
+                answer.agent?.let { agent = it }
+                publish { it.copy(commands = answer.slashCommands ?: it.commands) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ConversationApiException) {
+                val problem = when (e.status) {
+                    404 -> Problem.CommandGone(name)
+                    409 -> Problem.CommandBusy(name)
+                    else -> describe(e)
+                }
+                publish { it.copy(alert = problem) }
+            } catch (e: Exception) {
+                publish { it.copy(alert = describe(e)) }
+            }
+            keepSoon()
+        }
+        return true
+    }
+
+    /** A new chat's Task or Bot and name, as picked; fixed once its first message is in. */
     fun setChoice(next: WorkChoice) {
         scope.launch(lane) {
-            if (created || making || next == choice) return@launch
+            if (created || locked || next == choice || (!makesBots && next.kind == WorkKind.Bot)) return@launch
             choice = next
             publish()
         }
@@ -771,6 +1230,29 @@ class Conversation(
         }
     }
 
+    /**
+     * A Gen UI action's [result] as this person's message to this agent,
+     * drawn at once under the ID the computer will tell the agent with
+     * ([GenUiActionResult.messageId]), so its copy takes this one's place
+     * as an ordinary send's echo does. Nothing is sent from here.
+     */
+    fun showActionResult(result: GenUiActionResult) {
+        val id = result.messageId ?: return
+        scope.launch(lane) {
+            if (id in messages) return@launch
+            outgoing.removeAll { it.id == id && it.action != null }
+            outgoing += Outgoing(id, "", emptyList(), sentAt = now(), action = result)
+            publish()
+        }
+    }
+
+    /** Takes back [showActionResult]'s message [messageId]: the computer told the agent otherwise, or not at all. */
+    fun dropActionResult(messageId: String) {
+        scope.launch(lane) {
+            if (outgoing.removeAll { it.id == messageId && it.action != null }) publish()
+        }
+    }
+
     /** A failed send, queued again under the same id. */
     fun retrySend(id: String) {
         scope.launch(lane) {
@@ -800,13 +1282,53 @@ class Conversation(
         if (pumping?.isActive == true) return
         pumping = scope.launch(lane) {
             while (true) {
-                val next = outgoing.firstOrNull { !it.accepted && it.failure == null } ?: break
+                val next = outgoing.firstOrNull { !it.accepted && it.failure == null && it.action == null } ?: break
+                // Its photos still being read: it and everything after it wait ([prepared]).
+                if (next.waiting != null) break
+                writing = next.id
+                // A create that fails is told as `task_created` or `bot_created`, not as this send's error too.
+                var made = false
                 try {
+                    next.images.indices.forEach { uploads.set(UploadBoard.pictureKey(next.id, it), UploadPhase.Preparing) }
                     ensureCreated()
+                    made = true
                     val mode = sendingMode() ?: throw IllegalStateException("No model is set up on this computer.")
-                    upload(next.files)
-                    val message = withRetries { api.send(agentId, next.id, next.wire, next.images, mode) }
+                    // Pictures inline and files in the workspace only where the computer takes no attachments.
+                    val attached = attachments(next)
+                    val attachments = attached ?: upload(next.files)
+                    val images = if (attached == null) next.images else emptyList()
+                    // The words go as this try went, whatever the route's memory says by the time they do.
+                    val text = wire(next, attaching = cloudFiles || attached != null)
+                    skillRequested(next)
+                    val deliver: suspend (List<SentAttachment>) -> Message? = { files ->
+                        withRetries {
+                            // The bytes of each picture's base64 written say how far it is.
+                            var ranges: UploadRanges? = null
+                            val progress = com.slopus.happy.connection.BodyProgress { body, sent ->
+                                val found = ranges ?: UploadRanges(body, images.map { it.data }).also { ranges = it }
+                                found.shares(sent).forEachIndexed { index, share ->
+                                    uploads.set(UploadBoard.pictureKey(next.id, index), if (share >= 1f) UploadPhase.Done else UploadPhase.Uploading(share))
+                                }
+                            }
+                            withContext(progress) { api.send(agentId, next.id, text, images, mode, next.toolRequest, files) }
+                        }
+                    }
+                    val message = try {
+                        deliver(attachments)
+                    } catch (e: ConversationApiException) {
+                        // An upload the computer let go of before the message went (unsent for 24 h): checked and sent again once.
+                        if (attached == null || e.code != "attachment_not_found") throw e
+                        deliver(attachments(next) ?: throw e)
+                    }
+                    // All there, whatever the transport told on the way; the echo clears them.
+                    images.indices.forEach { uploads.set(UploadBoard.pictureKey(next.id, it), UploadPhase.Done) }
                     next.accepted = true
+                    // The first message of new work is its start: the person's next new chat opens on it.
+                    if (starting) {
+                        starting = false
+                        recordStarted(mode)
+                        onStarted(mode)
+                    }
                     if (message != null && message.id !in messages) {
                         messages[message.id] = message
                         if (message.runId != null) place(message.id, message.runId)
@@ -817,7 +1339,14 @@ class Conversation(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    uploads.clear(next.id)
                     next.failure = describe(e)
+                    next.retryable = transient(e)
+                    // The failed bubble has only a delivery mark; explain a file refusal as well.
+                    if (e is FilesUnavailable || e is FileTooLarge) publish { it.copy(alert = next.failure) }
+                    if (made) errorShown(ErrorArea.MessageSend, AnalyticsReasons.error(e))
+                } finally {
+                    writing = null
                 }
                 publish()
             }
@@ -825,31 +1354,158 @@ class Conversation(
     }
 
     /**
+     * Takes picture [index] out of message [id] while it is still on its
+     * way (iOS `removeAttachment`): what is being written stops and the rest
+     * goes again under the same id; a message left with nothing is taken
+     * back whole. A picture already all written stays.
+     */
+    fun removePicture(id: String, index: Int) {
+        scope.launch(lane) {
+            val send = outgoing.firstOrNull { it.id == id && !it.accepted } ?: return@launch
+            // A photo still being read: it is left out when the rest come.
+            val waiting = send.waiting
+            if (waiting != null && index - send.images.size in waiting.indices) {
+                send.waiting = waiting.filterIndexed { i, _ -> i != index - send.images.size }
+                publish()
+                return@launch
+            }
+            if (index !in send.images.indices || uploads.phase(UploadBoard.pictureKey(id, index)) == UploadPhase.Done) return@launch
+            // Nothing still writing sends the message as it was.
+            pumping?.takeIf { it.isActive && writing == id }?.let {
+                it.cancel()
+                it.join()
+            }
+            if (send.accepted) return@launch pump()
+            send.images = send.images.filterIndexed { i, _ -> i != index }
+            send.pictureFiles = send.pictureFiles.filterIndexed { i, _ -> i != index }
+            // What is left starts again under its new keys.
+            uploads.clear(id)
+            if (send.text.isEmpty() && send.images.isEmpty() && send.files.isEmpty() && send.toolRequest == null) outgoing.remove(send)
+            publish()
+            pump()
+        }
+    }
+
+    /**
      * Writes a send's [files] into the agent's workspace, each once: a retry
      * skips what went up, and the same bytes again count as written.
      */
-    private suspend fun upload(files: List<OutgoingFile>) {
-        if (files.all { it.uploaded }) return
+    private suspend fun upload(files: List<OutgoingFile>): List<SentAttachment> {
+        if (cloudFiles) return attach(files)
+        if (files.all { it.uploaded }) return emptyList()
         val workspaceId = agent?.workspaceId
             ?: withRetries { api.bootstrap(agentId) }.agent.workspaceId
             ?: throw IllegalStateException("This chat has no folder on the computer to put files in.")
         for (file in files) {
             if (file.uploaded) continue
-            val bytes = withContext(io) { file.file.readBytes() }
-            withRetries { api.uploadFile(workspaceId, file.path, bytes) }
+            withRetries { api.uploadFile(workspaceId, file.path, file.file, io) }
             file.uploaded = true
         }
+        return emptyList()
+    }
+
+    /**
+     * [files] as the agent's Happy Cloud attachments, each uploaded once: a
+     * file past what the server takes fails before any is read, and a
+     * server without the route says it takes none yet.
+     */
+    private suspend fun attach(files: List<OutgoingFile>): List<SentAttachment> {
+        files.firstOrNull { it.size > WorkspaceUploads.CLOUD_MAX_BYTES }?.let { throw FileTooLarge(it.name) }
+        for (file in files) {
+            if (file.attachmentId != null) continue
+            file.attachmentId = try {
+                withRetries { api.uploadAttachment(agentId, file, io) }
+            } catch (e: ConversationApiException) {
+                if (e.status == 404 || e.status == 405 || e.status == 501) throw FilesUnavailable()
+                if (e.status == 413) throw FileTooLarge(file.name)
+                throw e
+            }
+        }
+        return files.map { SentAttachment(it.attachmentId!!, it.name) }
+    }
+
+    /**
+     * A send's pictures and files as the agent's attachments
+     * ([AttachmentUploads]): a retry goes on from what the computer holds,
+     * and one already uploaded is only asked after, since an unsent upload
+     * expires. Each picture's ring follows its bytes, and its bytes are kept
+     * for its tile. Null for a send with neither, and where the computer has
+     * no attachments route, which is remembered for its connection a while.
+     */
+    private suspend fun attachments(send: Outgoing): List<SentAttachment>? {
+        if (attachmentRoute.missing) return null
+        val pictures = send.pictureFiles
+        val all = pictures + send.files
+        // Pictures without files of their own can only go inline.
+        if (all.isEmpty() || pictures.size != send.images.size) return null
+        val sizes = withContext(io) { all.map { it.file.length() } }
+        all.zip(sizes).firstOrNull { (_, size) -> size > AttachmentUploads.MAX_SIZE }?.let { (file, _) -> throw FileTooLarge(file.name) }
+        all.forEachIndexed { index, file ->
+            val key = UploadBoard.pictureKey(send.id, index).takeIf { index < pictures.size }
+            val size = sizes[index].coerceAtLeast(1)
+            file.attachmentId = try {
+                api.attach(agentId, file, io, retryDelayMillis) { sent -> key?.let { uploads.set(it, UploadPhase.Uploading(sent.toFloat() / size)) } }
+            } catch (e: AttachmentRouteMissing) {
+                // Only a send's first request tells: once any is in, the computer has the route.
+                if (all.any { it.attachmentId != null }) throw e
+                attachmentRoute.markMissing()
+                return null
+            } catch (e: ConversationApiException) {
+                if (e.status == 413) throw FileTooLarge(file.name)
+                throw e
+            }
+            key?.let { uploads.set(it, UploadPhase.Done) }
+            withContext(io) { runCatching { keepAttachment(file.attachmentId!!, file.file) } }
+        }
+        return all.mapIndexed { index, file -> SentAttachment(file.attachmentId!!, file.name, picture = index < pictures.size) }
+    }
+
+    /** The composer's [inline] pictures as files of their own, for a computer that takes them as attachments. */
+    private fun pictureFiles(inline: List<AttachmentPreview>): List<OutgoingFile> =
+        inline.map { OutgoingFile(WorkspaceUploads.localFile(it.uri), it.name, it.mimeType, it.size, path = "") }
+
+    /** Files go as attachments: on Happy Cloud, and to a computer with the route. */
+    private val attaches: Boolean get() = cloudFiles || !attachmentRoute.missing
+
+    /** What [send] says: its words where its files go as attachments beside them ([attaching]); else with the paths it wrote them to. */
+    private fun wire(send: Outgoing, attaching: Boolean): String = if (attaching) send.text else WorkspaceUploads.text(send.text, send.files)
+
+    /** [send] as its bubble reads until the agent has it: its files listed by name where they go as attachments, else by path. */
+    private fun shown(send: Outgoing): String =
+        if (attaches) WorkspaceUploads.listed(send.text, send.files.map { it.name }) else wire(send, attaching = false)
+
+    /**
+     * New work's first `/skill args` ([Outgoing.skill]) asks for the skill
+     * only once the agent just made offers it (its bootstrap's catalog);
+     * otherwise, a project skill of another name or one switched off
+     * meanwhile, the words go as they are, so nothing typed is lost.
+     * Decided once: a retry sends the same message.
+     */
+    private suspend fun skillRequested(send: Outgoing) {
+        val name = send.skill ?: return
+        val offered = withRetries { api.bootstrap(agentId) }.slashCommands.orEmpty().any { it.name == name && it.isSkill }
+        if (offered) send.toolRequest = skillRequest(name)
+        send.skill = null
     }
 
     /** The task or bot a new chat lives in, made once: a retry repeats the same ids, which is the same one. */
     private suspend fun ensureCreated() {
         val task = newTask ?: return
         val work = creating ?: scope.async(lane) {
-            val made = withRetries { api.createWork(task, choice) }
+            val made = try {
+                withRetries { api.createWork(task, choice) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                recordCreated(AnalyticsReasons.create(e))
+                throw e
+            }
+            recordCreated(null)
             newTask = null
             onTaskCreated(made)
             (made["task"] ?: made["bot"]).obj?.get("agent")?.let(AgentInfo::parse)?.let { agent = it }
-            publish { it.copy(created = true) }
+            // The computer's skills were the new chat's; the agent's own catalog comes with its history.
+            publish { it.copy(created = true, commands = emptyList()) }
             // Typed while it was made: that goes up now under the real agent.
             if (!draftSynced) saveDraftSoon(0)
             reload()
@@ -875,11 +1531,120 @@ class Conversation(
         }
     }
 
+    /** `task_created` or `bot_created` as the attempt ended; [error] null when it worked. */
+    private fun recordCreated(error: CreateError?) {
+        record(if (choice.kind == WorkKind.Bot) AnalyticsEvent.BotCreated(error) else AnalyticsEvent.TaskCreated(error))
+    }
+
+    /**
+     * Takes [send] to deliver ([pump]). The person sent it: its
+     * `message_sent` goes now, once, with the mode it goes with as things
+     * stand, whether or not it ever reaches the computer, and not again on
+     * a retry. Steering: something before it is still running or on its way.
+     */
+    private fun queue(send: Outgoing) {
+        val newWork = starting && outgoing.isEmpty()
+        val steering = !newWork && (running || agent?.isWorking == true || outgoing.any { it.failure == null && it.action == null })
+        outgoing += send
+        recordSent(send, mode ?: catalog?.let(::defaultMode), newWork, steering)
+    }
+
+    /** New work's first message went with [mode]: its `conversation_created`. */
+    private fun recordStarted(mode: Mode) {
+        record(AnalyticsEvent.ConversationCreated(mode.modelId, providerKind(mode), Effort.of(mode.effort)))
+    }
+
+    private fun providerKind(mode: Mode) =
+        ProviderKind.of(catalog?.provider(mode.providerId)?.type ?: catalog?.model(mode.providerId, mode.modelId)?.providerType)
+
+    private fun recordSent(sent: Outgoing, mode: Mode?, newWork: Boolean, steering: Boolean) {
+        val address = address()
+        val attachments = sent.images.size + sent.files.size + (sent.waiting?.size ?: 0)
+        record(
+            AnalyticsEvent.MessageSent(
+                source = when {
+                    sent.voice -> MessageSource.Voice
+                    newWork -> MessageSource.NewSession
+                    else -> MessageSource.Chat
+                },
+                target = address?.target,
+                sessionClient = SessionClient.HappyAgent,
+                model = mode?.modelId,
+                modelProviderKind = mode?.let(::providerKind),
+                effort = mode?.let { Effort.of(it.effort) },
+                chiefOfStaff = address?.chiefOfStaff == true,
+                taskDepth = address?.taskDepth,
+                hasAttachment = attachments > 0,
+                isSteering = steering,
+            ),
+        )
+    }
+
     private suspend fun sendingMode(): Mode? {
         mode?.let { return it }
-        val found = readCatalog().defaults
+        val found = defaultMode(readCatalog())
         // A pick made while the default was read wins.
         return mode ?: found?.also { mode = it; publish() }
+    }
+
+    /** What a message runs with when nothing was picked: a new chat's start, else the catalog's default. */
+    private fun defaultMode(catalog: ModeCatalog): Mode? =
+        (if (starting) preferences?.value?.startMode(catalog) else null) ?: catalog.defaults
+
+    /** An unpicked new chat shows the mode it would start on, as the catalog and preferences now say; true when that changed it. */
+    private fun adoptStartMode(): Boolean {
+        val catalog = catalog ?: return false
+        if (!starting || picked != null) return false
+        val next = defaultMode(catalog) ?: return false
+        if (next == mode) return false
+        mode = next
+        return true
+    }
+
+    /**
+     * Reads the computer's models again (`config.updated`, a reconnect): hidden accounts and models, names,
+     * windows, and each account's speeds; a speed taken away is dropped from the mode, as desktop's draft does.
+     */
+    private fun rereadCatalog() {
+        scope.launch(lane) {
+            val found = try {
+                api.catalog()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
+            }
+            catalogRead = null
+            if (found != catalog) {
+                catalog = found
+                adoptStartMode()
+                mode = mode?.let(found::reconcileTier)
+                picked = picked?.let(found::reconcileTier)
+                publish()
+            }
+        }
+    }
+
+    private var skillsReading: Job? = null
+
+    /**
+     * A new chat's commands before it has an agent: the computer's global
+     * skills ([ConversationApi.skills]), so its first message can be one. A
+     * failed read offers what was there; the made agent's own catalog
+     * replaces them.
+     */
+    private fun readSkills() {
+        skillsReading?.cancel()
+        skillsReading = scope.launch(lane) {
+            val skills = try {
+                api.skills()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
+            }
+            if (!created && skills != snapshot.commands) publish { it.copy(commands = skills) }
+        }
     }
 
     /** The computer's models, read once; a failed read is asked again next time. */
@@ -896,6 +1661,7 @@ class Conversation(
         }
         if (catalog == null) {
             catalog = found
+            adoptStartMode()
             publish()
         }
         return found
@@ -959,36 +1725,55 @@ class Conversation(
     suspend fun answer(questionId: String, answers: Map<String, List<String>>) {
         withContext(lane) {
             if (snapshot.answering) return@withContext
-            publish { it.copy(answering = true) }
+            val asked = snapshot.question?.takeIf { it.id == questionId }
+            publish { it.copy(answering = true, answerFailure = null) }
             try {
                 api.answer(agentId, questionId, answers)
+                asked?.let { answered[questionId] = it.copy(status = "answered", answers = answers) }
                 publish { it.copy(answering = false, question = it.question?.takeIf { q -> q.id != questionId }) }
             } catch (e: CancellationException) {
+                publish { it.copy(answering = false) }
                 throw e
             } catch (e: ConversationApiException) {
                 // Answered elsewhere or no longer asked: what stands now is read again.
+                if (e.status != 409) {
+                    publish { it.copy(answering = false, answerFailure = describe(e)) }
+                    throw e
+                }
                 publish { it.copy(answering = false) }
-                if (e.status != 409) throw e
                 readQuestion()
             } catch (e: Exception) {
-                publish { it.copy(answering = false) }
+                publish { it.copy(answering = false, answerFailure = describe(e)) }
                 throw e
             }
         }
     }
 
     fun dismissAlert() {
-        scope.launch(lane) { publish { it.copy(alert = null, workFailure = null) } }
+        scope.launch(lane) { publish { it.copy(alert = null) } }
     }
 
     /** A tool's presented item, read whole. */
-    suspend fun media(ref: MediaRef): ByteArray = api.media(agentId, ref.toolCallId, ref.index)
+    suspend fun media(ref: MediaRef): ByteArray = api.media(agentId, ref)
+
+    /** The tool call [callId] as this conversation holds it now, and where it is in history; null where it holds none. */
+    suspend fun toolCall(callId: String): LocatedCall? = withContext(lane) {
+        fun inMessage(id: String) = (messages[id]?.content?.firstOrNull { it is Block.ToolCall && it.id == callId } as? Block.ToolCall)
+        runs.forEachIndexed { index, (runId, ids) ->
+            for (id in ids) inMessage(id)?.let { return@withContext LocatedCall(it, runId, runs.getOrNull(index + 1)?.first) }
+        }
+        pending.firstNotNullOfOrNull(::inMessage)?.let { LocatedCall(it, null, null) }
+    }
+
+    /** The tool call [callId] read whole from history, its raw data included; [located] finds its run at once. */
+    suspend fun fullToolCall(callId: String, located: LocatedCall? = null): Block.ToolCall? =
+        ToolCallReader(api, agentId).read(callId, located ?: toolCall(callId))
 
     private fun markRead() {
         if (!created) return
         scope.launch(lane) {
             try {
-                api.markRead(agentId)
+                read?.invoke(agentId) ?: api.markRead(agentId)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -1072,24 +1857,125 @@ class Conversation(
         _state.value = snapshot
     }
 
+    /** Each sent message's time as its bubble first showed it, by message id (iOS's ChatPlanner times, 65f9eb1a0). */
+    private val shownAt = HashMap<String, Long>()
+
+    /** [rows] with a person's message keeping the time its send showed: the echo's stamp is the computer's. */
+    private fun sentAt(rows: List<ConversationRow>): List<ConversationRow> {
+        val user = rows.singleOrNull() as? ConversationRow.User ?: return rows
+        val shown = shownAt[user.messageId] ?: return rows
+        return if (shown == user.createdAt) rows else listOf(user.copy(createdAt = shown))
+    }
+
+    /**
+     * [rows] with their questions where they stand (iOS 7f6355041): the one
+     * [waiting] is pinned to the end instead, one answered here settles as
+     * answered before its result is read, and one still asked with nothing
+     * to show yet is left out. Others are tool rows.
+     */
+    private fun settled(rows: List<ConversationRow>, waiting: Question?): List<ConversationRow> {
+        if (rows.none { it is ConversationRow.Ask || (it is ConversationRow.Tool && it.name == Question.TOOL_NAME) }) return rows
+        return rows.mapNotNull { row ->
+            when {
+                row is ConversationRow.Ask -> row.takeIf { it.question.id != waiting?.id }
+                row is ConversationRow.Tool && row.name == Question.TOOL_NAME && row.callId != null -> {
+                    val settles = answered[row.callId]
+                    when {
+                        row.callId == waiting?.id -> null
+                        settles != null -> ConversationRow.Ask(ConversationRowBuilder.askKey(row.callId), settles, AskPhase.Answered)
+                        row.status == "running" -> null
+                        else -> row
+                    }
+                }
+                else -> row
+            }
+        }
+    }
+
     private fun derive(base: ConversationState): ConversationState {
         val agent = agent
         val working = running || agent?.isWorking == true || outgoing.any { it.accepted }
         val parentAgentId = agent?.parentAgentId
-        val rows = ArrayList<ConversationRow>()
-        val lastRun = runs.lastOrNull()?.first
+        var rows = ArrayList<ConversationRow>()
+        val lastRun = lastTurn()
+        val waiting = base.question
+        val grouped = grouped?.value == true
+        // Under Group tool calls, the calls of a turn opened on its traces are each a row.
+        val apart = HashSet<String>()
         for ((runId, ids) in runs) {
             val streaming = working && runId == lastRun
-            for (id in ids) messages[id]?.let { rows += builder.rows(it, agentId, parentAgentId, streaming && it.role == "agent") }
+            val turn = ArrayList<ConversationRow>()
+            var tools = 0
+            for (id in ids) messages[id]?.let { message ->
+                if (message.role == "agent") tools += message.content.count { it is Block.ToolCall }
+                turn += settled(sentAt(builder.rows(message, agentId, parentAgentId, streaming && message.role == "agent")), waiting)
+            }
+            val info = runInfo[runId]
+            // A standalone run is no turn: what the server wrote in it stands as it is, with no end and no fold.
+            if (info?.standalone == true) {
+                rows += turn
+                continue
+            }
+            // Ended: how, after how long, and the answer to copy (desktop's `turnStatus`); then it folds.
+            val endedAt = info?.endedAt
+            if (endedAt == null) unended += runId else if (unended.remove(runId)) settling += runId
+            if (endedAt != null) {
+                val at = turn.indexOfLast { it is ConversationRow.Text }
+                val answer = (turn.getOrNull(at) as? ConversationRow.Text)?.text
+                val ended = ConversationRow.TurnEnd(
+                    key = "$runId:status",
+                    turn = runId,
+                    reason = info.reason ?: "completed",
+                    durationMs = info.startedAt?.let { maxOf(0, endedAt - it) },
+                    tools = tools,
+                    copyText = answer,
+                    endedAt = endedAt,
+                )
+                // Its copy is how the turn ended, as desktop's: the answer keeps no button of its own.
+                if (ended.complete && answer != null) turn[at] = (turn[at] as ConversationRow.Text).copy(copies = false)
+                turn += ended
+            }
+            if (grouped) {
+                // One copy button a turn: its end's, or, where the end offers none, its last words'. A turn still
+                // running shows none, so words never lose a button (and their row its height) as more come.
+                val end = turn.lastOrNull() as? ConversationRow.TurnEnd
+                val last = if (end != null && !end.complete) turn.indexOfLast { it is ConversationRow.Text } else -1
+                for (i in turn.indices) (turn[i] as? ConversationRow.Text)?.takeIf { it.copies && i != last }?.let { turn[i] = it.copy(copies = false) }
+            }
+            val folded = TurnFold.fold(runId, turn, runId in expanded, grouped, quiet = grouped && runId in settling)
+            if (grouped && runId in expanded) folded.forEach { apart += it.key }
+            rows += folded
         }
-        for (id in pending) messages[id]?.let { rows += builder.rows(it, agentId, parentAgentId, false) }
+        // A question waiting on the person is pinned to the end, under the work; a secret's form stays over the composer.
+        if (waiting != null && waiting.secret == null) {
+            val phase = when {
+                base.answering -> AskPhase.Submitting
+                base.answerFailure != null -> AskPhase.Failed(base.answerFailure)
+                else -> AskPhase.Pending
+            }
+            rows += ConversationRow.Ask(ConversationRowBuilder.askKey(waiting.id), waiting, phase)
+        }
+        if (grouped) {
+            // What follows the work (a person's sends) ends none of it: their rows come after.
+            val sections = ToolSections.group(rows, working, sectionsEnded, apart) { row -> messages[row.key.substringBeforeLast(':')]?.createdAt?.takeIf { it > 0 } }
+            rows = ArrayList(sections)
+        }
+        for (id in pending) messages[id]?.let { rows += sentAt(builder.rows(it, agentId, parentAgentId, false)) }
         for (send in outgoing) {
+            val action = send.action
+            if (action != null) {
+                if (action.mark != null) rows += ConversationRow.SelfNote("${send.id}:action", send.id, null, "", null, action)
+                continue
+            }
             val delivery = send.failure?.let(Delivery::Failed) ?: if (send.accepted) Delivery.Pending else Delivery.Sending
-            rows += ConversationRow.User("${send.id}:user", send.id, send.wire, com.slopus.happy.chat.markdown.parseMarkdown(send.wire), send.images, delivery)
+            val time = shownAt.getOrPut(send.id) { send.sentAt }
+            val text = shown(send)
+            rows += ConversationRow.User("${send.id}:user", send.id, text, com.slopus.happy.chat.markdown.parseMarkdown(text, hasSettingsPage), send.images + send.thumbnails, delivery, time)
         }
+        if (opened.isNotEmpty()) rows.replaceAll { if (it is ConversationRow.User && it.key in opened) it.copy(opened = true) else it }
         builder.forget(messages.keys)
-        val produced = lastRun != null && running &&
-            runs.last().second.any { id -> messages[id]?.let { it.role == "agent" && it.content.isNotEmpty() } == true }
+        val produced = running &&
+            runs.firstOrNull { it.first == lastRun }?.second.orEmpty().any { id -> messages[id]?.let { it.role == "agent" && it.content.isNotEmpty() } == true }
         val activity = when {
             base.question != null -> Activity.AwaitingAnswer
             !working -> if ((agent?.subagentsRunning ?: 0) > 0) Activity.Delegating else null
@@ -1103,7 +1989,7 @@ class Conversation(
         typesetter?.prepare(newestFirst)
         return base.copy(
             created = created,
-            newWork = if (created) null else NewWork(choice, making),
+            newWork = if (created) null else NewWork(choice, locked, makesBots),
             rows = newestFirst,
             agent = agent,
             mode = mode,
@@ -1111,10 +1997,25 @@ class Conversation(
             working = working,
             activity = activity,
             draft = draft,
+            unsettledSends = outgoing.any { !it.accepted && it.action == null },
+            actionResults = messages.values.mapNotNull { m -> m.genUiAction?.let(GenUiActionResult::parse) } + outgoing.mapNotNull { it.action },
         )
     }
 
     companion object {
+        /** The tool a skill's invocation asks the agent to run first. */
+        const val READ_SKILL = "read_skill"
+
+        /** A skill's message: `/name`, then its arguments after one space. */
+        fun skillText(name: String, arguments: String?): String =
+            arguments?.trim()?.takeIf { it.isNotEmpty() }?.let { "/$name $it" } ?: "/$name"
+
+        /** The `read_skill` request a skill's message carries (desktop aa8a2529). */
+        fun skillRequest(name: String) = ToolRequest(READ_SKILL, mapOf("name" to name))
+
+        /** The computer's skills changed (API.md "Live synchronization"). */
+        const val SKILLS_UPDATED = "skills.updated"
+
         /** Pages of catch-up read after the kept history before reading the newest page whole instead. */
         const val MAX_CATCH_UP_PAGES = 4
 
@@ -1126,36 +2027,25 @@ class Conversation(
         }
 
         /** Why [e] happened, for the person: the agent's own words where it gave some. */
-        fun describe(e: Exception): Problem = when (e) {
+        fun describe(e: Exception): Problem = when {
+            // Plain words of the phone's own, never the server's "This needs the … permission."
+            e is ConversationApiException && com.slopus.happy.agent.Permission.refused(e.status, e.code, e.message) -> Problem.Forbidden
+            e is com.slopus.happy.agent.AgentApiException && com.slopus.happy.agent.Permission.refused(e.status, e.code, e.message) -> Problem.Forbidden
+            else -> describeOther(e)
+        }
+
+        private fun describeOther(e: Exception): Problem = when (e) {
+            is FilesUnavailable -> Problem.FilesUnavailable
+            is FileTooLarge -> Problem.FileTooLarge(e.name)
             is AgentConnectionException -> Problem.Link(e.reason)
             is ConversationApiException -> e.message?.takeIf { it.isNotBlank() }?.let(Problem::Said) ?: Problem.Refused(e.status)
             else -> e.message?.takeIf { it.isNotBlank() }?.let(Problem::Said) ?: Problem.Unknown
         }
-
-        /**
-         * `message.delta` applied exactly as the API says (offsets in UTF-16
-         * units, which Kotlin strings are), or null where the message must
-         * be read again.
-         */
-        fun grow(message: Message, index: Int, offset: Int?, append: String): Message? {
-            val block = message.content.getOrNull(index) ?: return null
-            val current = when (block) {
-                is Block.Text -> block.text
-                is Block.Reasoning -> block.text
-                else -> return null
-            }
-            val at = offset ?: current.length
-            if (current.length < at) return null
-            val after = current.substring(at)
-            val grown = when {
-                after.isEmpty() -> current + append
-                after.length >= append.length -> return if (after.startsWith(append)) message else null
-                append.startsWith(after) -> current + append.substring(after.length)
-                else -> return null
-            }
-            val content = message.content.toMutableList()
-            content[index] = if (block is Block.Reasoning) Block.Reasoning(grown) else Block.Text(grown)
-            return message.copy(content = content)
-        }
     }
 }
+
+/** A send's files, on a server that takes none yet. */
+private class FilesUnavailable : Exception("File attachments aren't available on this server yet.")
+
+/** A send's file [name], past what the server takes. */
+private class FileTooLarge(val name: String) : Exception("$name is too large to send.")

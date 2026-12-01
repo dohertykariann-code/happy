@@ -22,6 +22,7 @@ import kotlin.math.roundToInt
 
 object DiffTags {
     const val CHUNK = "diff.chunk"
+    const val NEW_FILE = "diff.newFile"
     const val FILE = "diff.file"
     const val GUTTER = "diff.gutter"
     const val LINE = "diff.line"
@@ -33,6 +34,10 @@ object DiffTags {
     const val IMAGE = "diff.image"
     const val CHEVRON = "diff.chevron"
     const val SIZE_HINT = "diff.sizeHint"
+    const val OPEN_FILE = "diff.openFile"
+    const val COPYABLE = "diff.copyable"
+    const val COPY = "diff.copy"
+    const val MARKDOWN_FACE = "diff.markdownFace"
     const val SPINNER = "diff.spinner"
     const val SYNTAX_PENDING = "diff.syntaxPending"
     const val SYNTAX_READY = "diff.syntaxReady"

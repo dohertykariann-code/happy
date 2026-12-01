@@ -61,8 +61,6 @@ final class DaemonTests: XCTestCase {
     func testSidebarReadsAndStreamsOverTailcat() async throws {
         let client = client(try await credentials())
         defer { Task { await client.close() } }
-        let health = try await client.health()
-        XCTAssertEqual(health.capabilities?.sidebarOperations, true)
         let sidebar = try await client.sidebar(widgets: true)
         let document = try SpaceSidebar.parse(sidebar.html)
         XCTAssertTrue(document.items.contains(.search))
@@ -71,6 +69,31 @@ final class DaemonTests: XCTestCase {
         var frames = try await client.events(after: nil).makeAsyncIterator()
         let hello = try await frames.next()
         XCTAssertEqual(hello?.event, "hello")
+    }
+
+    /// As the app makes it, the endpoint over the shared and file clients:
+    /// the event stream stays open while a query and a file go, and while
+    /// the file clients are let go and made again.
+    func testEachCategoryGoesOverItsOwnClient() async throws {
+        let credentials = try await credentials()
+        let endpoint = AgentEndpoint(credentials) { _ in }
+        let transport = AgentEndpointTransport(endpoint: endpoint) { AgentHTTPTransport(address: $0.address, port: $0.port, publicUrl: $0.publicUrl, tailcatAvailable: $0.tailcatAvailable != false) }
+        let client = AgentClient(transport: transport, token: credentials.deviceToken)
+        let health = try await client.health()
+        XCTAssertTrue(health.ready)
+        var frames = try await client.events(after: nil).makeAsyncIterator()
+        let hello = try await frames.next()
+        XCTAssertEqual(hello?.event, "hello")
+        let bots = try await client.bots()
+        XCTAssertFalse(bots.isEmpty)
+        let avatar = try await transport.request(method: "GET", path: "/v0/node/avatar", credential: credentials.deviceToken, body: nil, headers: ["Accept": "image/*"], category: .file)
+        XCTAssertTrue([200, 404].contains(avatar.status), "\(avatar.status)")
+        await transport.reset(.file)
+        let again = try await transport.request(method: "GET", path: "/v0/node/avatar", credential: credentials.deviceToken, body: nil, headers: ["Accept": "image/*"], category: .file)
+        XCTAssertEqual(again.status, avatar.status)
+        let botsAgain = try await client.bots()
+        XCTAssertEqual(botsAgain.count, bots.count)
+        await transport.close()
     }
 
     func testStoreFoldsAndHearsItsOwnEcho() async throws {
@@ -158,19 +181,22 @@ final class DaemonTests: XCTestCase {
         await store.stop()
     }
 
-    /// A Surface made elsewhere (desktop, an agent) reads here: a todo list
-    /// takes a todo, a document reads as its Markdown.
-    func testSurfacesMadeElsewhereRead() async throws {
+    /// A todo list or document made elsewhere (desktop, an agent) reads
+    /// here through its artifact: a todo list takes a todo, a document
+    /// reads as its Markdown.
+    func testCollaborativeArtifactsMadeElsewhereRead() async throws {
         let credentials = try await credentials()
         let client = client(credentials)
         let (api, _) = try daemon()
-        let list = try XCTUnwrap(call(api, ["POST", "/v0/surfaces", #"{"type":"todo","name":"Read list"}"#])["surface"]?["id"]?.stringValue)
-        try await client.addTodo(list, id: ClientID.make(), text: "Buy oranges")
-        let todos = try await client.todos(list)
+        guard let list = try call(api, ["POST", "/v0/artifacts", #"{"type":"todo","title":"Read list"}"#])["artifact"]?["id"]?.stringValue else {
+            throw XCTSkip("This daemon keeps no collaborative artifacts")
+        }
+        _ = try await client.createTodo(list, id: TodoID.make(), text: "Buy oranges", mutationId: ClientID.make())
+        let todos = try await client.todos(list, scope: .active)
         XCTAssertEqual(todos.map(\.text), ["Buy oranges"])
-        let made = try call(api, ["POST", "/v0/surfaces", ##"{"type":"document","name":"Read notes","text":"# Read notes\n"}"##])
-        guard let document = made["surface"]?["id"]?.stringValue else { throw XCTSkip("This daemon serves no documents") }
-        let text = try await client.document(document)
+        let made = try call(api, ["POST", "/v0/artifacts", ##"{"type":"rich_document","title":"Read notes","text":"# Read notes\n"}"##])
+        let document = try XCTUnwrap(made["artifact"]?["id"]?.stringValue)
+        let text = try await client.documentMarkdown(document).text
         XCTAssertTrue(text.contains("Read notes"), text)
     }
 

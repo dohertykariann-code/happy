@@ -11,6 +11,7 @@ import androidx.navigation.compose.rememberNavController
 import com.slopus.happy.agent.AgentClient
 import com.slopus.happy.artifacts.ArtifactClient
 import com.slopus.happy.artifacts.ArtifactRef
+import com.slopus.happy.connection.RequestCategory
 import com.slopus.happy.connection.Transport
 import com.slopus.happy.connection.TransportResponse
 import com.slopus.happy.conversation.Conversation
@@ -55,12 +56,13 @@ fun FixtureScreens(transport: FixtureTransport, scope: CoroutineScope, onConvers
             DisposableEffect(conversation) { onDispose { conversation.setVisible(false) } }
             ConversationScreen(
                 state = state,
-                connection = null,
                 actions = remember(conversation, nav) {
                     ConversationScreenActions(
                         onBack = {},
                         onDraftChange = conversation::setDraft,
+                        onModeChange = conversation::setMode,
                         onSend = { words, attachments -> conversation.send(words, attachments) },
+                        onSendPending = { words, attachments, pending -> conversation.send(words, attachments, pending) },
                         onAnswer = conversation::answer,
                         onOpenArtifact = { row -> nav.navigate("artifact/${row.artifactId}") },
                         onRetryLoad = conversation::retryLoad,
@@ -91,7 +93,7 @@ fun FixtureScreens(transport: FixtureTransport, scope: CoroutineScope, onConvers
                     ArtifactActions(
                         onBack = { nav.popBackStack() },
                         link = loader::link,
-                        fileReader = { file -> files(transport).bytes(artifactId, loader.version!!.number, file.path) },
+                        fileReader = { file, progress -> files(transport).bytes(artifactId, loader.version!!.number, file.path, progress = progress) },
                         artifactKey = "artifact-$artifactId",
                     )
                 },
@@ -104,8 +106,8 @@ private fun files(transport: FixtureTransport) = ArtifactClient(AgentClient(Fixt
 
 /** The fixture's answers as a [Transport], for the artifact client, which speaks to one. */
 private class FixtureAgent(private val transport: FixtureTransport) : Transport {
-    override suspend fun request(method: String, path: String, credential: String, body: ByteArray?, headers: Map<String, String>): TransportResponse =
-        transport.request(method, path, body?.let { Json.parseToJsonElement(it.decodeToString()) })
+    override suspend fun request(method: String, path: String, credential: String, body: ByteArray?, headers: Map<String, String>, category: RequestCategory): TransportResponse =
+        transport.request(method, path, body?.let { Json.parseToJsonElement(it.decodeToString()) }, category)
 
     override suspend fun close() {}
 }

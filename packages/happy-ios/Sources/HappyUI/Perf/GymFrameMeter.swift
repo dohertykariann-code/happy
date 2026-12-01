@@ -20,7 +20,13 @@ import UltraView
 @MainActor
 public final class GymFrameMeter: NSObject {
     public static func installIfAsked(in window: UIWindow) {
-        guard ProcessInfo.processInfo.environment["HAPPY_GYM_METER"] == "1", shared == nil else { return }
+        guard ProcessInfo.processInfo.environment["HAPPY_GYM_METER"] == "1" else { return }
+        // A process's later window (the hosted tests make one a test)
+        // takes the one meter over.
+        if let shared {
+            if shared.button.window !== window { shared.place(in: window) }
+            return
+        }
         let meter = GymFrameMeter(window: window)
         shared = meter
         // `-avatar-fps N` (`gym.py run --avatar-fps`): live avatars at N
@@ -63,17 +69,11 @@ public final class GymFrameMeter: NSObject {
         button.alpha = 0.02
         button.backgroundColor = .black
         button.addTarget(self, action: #selector(reset), for: .touchUpInside)
-        window.addSubview(button)
-        button.frame = CGRect(x: 0, y: window.bounds.height - 8, width: 8, height: 8)
-        button.autoresizingMask = [.flexibleTopMargin, .flexibleRightMargin]
         run.accessibilityIdentifier = "gym-run"
         run.alpha = 0.02
         run.backgroundColor = .black
         run.addTarget(self, action: #selector(runScript), for: .touchUpInside)
-        window.addSubview(run)
-        run.frame = CGRect(x: 0, y: window.bounds.height - 20, width: 8, height: 8)
-        run.autoresizingMask = [.flexibleTopMargin, .flexibleRightMargin]
-        keepOnTop(window)
+        place(in: window)
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
         link.add(to: .main, forMode: .common)
         self.link = link
@@ -99,6 +99,17 @@ public final class GymFrameMeter: NSObject {
 
     nonisolated static let resetNotification = "com.slopus.happy.gym.reset"
     nonisolated static let runNotification = "com.slopus.happy.gym.run"
+
+    /// The button and the run button in `window`'s corner, on top.
+    private func place(in window: UIWindow) {
+        window.addSubview(button)
+        button.frame = CGRect(x: 0, y: window.bounds.height - 8, width: 8, height: 8)
+        button.autoresizingMask = [.flexibleTopMargin, .flexibleRightMargin]
+        window.addSubview(run)
+        run.frame = CGRect(x: 0, y: window.bounds.height - 20, width: 8, height: 8)
+        run.autoresizingMask = [.flexibleTopMargin, .flexibleRightMargin]
+        keepOnTop(window)
+    }
 
     private func keepOnTop(_ window: UIWindow) {
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self, weak window] _ in
@@ -256,6 +267,10 @@ public final class GymFrameMeter: NSObject {
             ("max", String(format: "%.2f", (intervals.max() ?? 0) * 1000)),
             ("mainP50", String(format: "%.2f", percentile(busyPerFrame, 0.5) * 1000)),
             ("mainP95", String(format: "%.2f", percentile(busyPerFrame, 0.95) * 1000)),
+            ("mainP99", String(format: "%.2f", percentile(busyPerFrame, 0.99) * 1000)),
+            // Frames whose main-thread work passed a 60 Hz and a 120 Hz frame.
+            ("mainOver16", "\(busyPerFrame.filter { $0 > 1.0 / 60 }.count)"),
+            ("mainOver8", "\(busyPerFrame.filter { $0 > 1.0 / 120 }.count)"),
             ("mainMax", String(format: "%.2f", longestBusy * 1000)),
             ("applies", "\(applies.count)"),
             ("applyMax", String(format: "%.1f", (applies.max() ?? 0) * 1000)),
@@ -357,10 +372,9 @@ public final class GymFrameMeter: NSObject {
                 // The list owns a measured window, not a contentSize. Its
                 // public input seam moves that window and reports real
                 // scrolls to the meter, including newly loaded history.
-                let inverted = ultra.contentView.transform.d < 0
                 let index = ultra.loadedIndexRange.lowerBound + ultra.loadedIndexRange.count / 2
                 let before = ultra.settledFrame(at: index)
-                translation += Double(velocity) * dt * (inverted ? 1 : -1)
+                translation -= Double(velocity) * dt
                 GymFrameMeter.scrolling = true
                 ultra.receiveScrollInput(.init(time: link.timestamp, phase: .changed,
                                                translation: .init(x: 0, y: translation)))
@@ -368,8 +382,7 @@ public final class GymFrameMeter: NSObject {
                     GymFrameMeter.shared?.scriptPoints += abs(after.minY - before.minY)
                 }
                 let older = velocity < 0
-                let hit = inverted ? (older ? ultra.reachedBottom : ultra.reachedTop)
-                                   : (older ? ultra.reachedTop : ultra.reachedBottom)
+                let hit = older ? ultra.reachedTop : ultra.reachedBottom
                 if drag {
                     remaining -= dt
                     if remaining <= 0 || hit { velocity = 0 }

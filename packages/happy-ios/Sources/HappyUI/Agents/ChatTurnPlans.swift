@@ -29,6 +29,9 @@ struct ToolWords: Equatable {
         case "agent_spawn":
             verb = status == "failed" ? W.failedToSpawn : tool.running ? W.spawning : W.spawned
             subject = presentation?.model.map { W.subAgent($0.name) } ?? W.subAgent
+        case "compaction":
+            verb = status == "failed" ? W.failedCall : tool.running ? W.compacting : W.compacted
+            subject = W.compaction(before: presentation?.tokensBefore, after: presentation?.tokensAfter)
         case "search":
             verb = Self.verb(name, status: status, presentation: presentation)
             subject = presentation?.query ?? ""
@@ -68,14 +71,40 @@ struct ToolWords: Equatable {
             mono = true
         default:
             verb = Self.verb(name, status: status, presentation: presentation)
-            if name.hasPrefix("mcp__"), presentation == nil {
+            if let plan = Self.plan(tool) {
+                verb = status == "failed" ? W.failedCall : W.updated
+                subject = plan
+            } else if presentation == nil, ["webfetch", "web_fetch"].contains(lower), let url = tool.arguments?["url"]?.stringValue, !url.isEmpty {
+                verb = status == "failed" ? W.failedCall : tool.running ? W.reading : W.read
+                subject = url.replacingOccurrences(of: "^https?://", with: "", options: .regularExpression)
+            } else if name.hasPrefix("mcp__"), presentation == nil {
                 let parts = name.components(separatedBy: "__")
-                subject = parts.count >= 3 ? "\(parts[1]) · \(parts[2...].joined(separator: " "))" : Self.humanize(name)
+                subject = parts.count >= 3 ? "\(parts[1]) · \(parts[2...].joined(separator: "__"))" : Self.humanize(name)
             } else {
                 subject = lower == "wait_agent" ? W.forSubagents : Self.humanize(name)
             }
         }
         glyph = Self.glyph(name, presentation: presentation, failed: tool.failed)
+        if !tool.failed, presentation == nil, ["update_plan", "todo_write", "todowrite"].contains(lower) { glyph = .ionicons("checkbox-outline") }
+        if name.hasPrefix("mcp__") {
+            subject = Self.humanize(name)
+            mono = false
+        } else if let summary = ToolSummary.text(name: name, arguments: tool.arguments) {
+            verb = ""
+            mono = false
+            // A plan keeps its progress as well as why it changed.
+            subject = Self.plan(tool).map { "\($0) · \(summary)" } ?? summary
+        }
+        if !name.hasPrefix("mcp__") { subject = ToolSummary.normalized(subject) ?? "" }
+    }
+
+    /// A plan's line says how far it has got (`ToolDetail`'s checklist).
+    static func plan(_ tool: ChatItem.Tool) -> String? {
+        guard tool.presentation == nil, tool.arguments != nil, ["update_plan", "todo_write", "todowrite"].contains(tool.name.lowercased()) else { return nil }
+        for case .checklist(_, let todos) in ToolDetail(tool).sections where !todos.isEmpty {
+            return Strings.ToolDetail.planProgress(done: todos.filter { $0.state == .done }.count, of: todos.count)
+        }
+        return nil
     }
 
     private static func matches(_ pattern: String, _ text: String) -> Bool {
@@ -136,12 +165,31 @@ struct ToolWords: Equatable {
         return .ionicons("flash-outline")
     }
 
+    /// The kind of step a call was, in the word its line leads with once
+    /// done (`agentActivityKindName`): "Read", "Edit", "Bash"; a call with
+    /// no such word by its own name. How it ended is left out, so a failed
+    /// read is still a read. What a tool section's summary counts.
+    static func kind(_ tool: ChatItem.Tool) -> String {
+        let verb = switch verb(tool.name, status: "completed", presentation: tool.presentation) {
+        case W.exploring, W.explored: "Explore"
+        case W.typing, W.typed: "Type"
+        case W.reading: W.read
+        case W.editing, W.edited: W.edit
+        case W.waiting, W.waited: "Wait"
+        case W.used, W.tool: W.tool
+        case W.created: "Create"
+        case W.updated: "Update"
+        case let other: other
+        }
+        return verb == W.tool ? humanize(tool.name) : verb
+    }
+
     /// `humanizeToolName`.
     static func humanize(_ name: String) -> String {
         if let known = W.toolNames[name] { return known }
         if name.hasPrefix("mcp__") {
             let parts = name.components(separatedBy: "__")
-            if parts.count >= 3 { return "\(parts[1]) · \(parts[2...].joined(separator: " "))" }
+            if parts.count >= 3 { return "\(parts[1]) · \(parts[2...].joined(separator: "__"))" }
         }
         var text = name.replacingOccurrences(of: "[_-]+", with: " ", options: .regularExpression)
         text = text.replacingOccurrences(of: "([a-z0-9])([A-Z])", with: "$1 $2", options: .regularExpression)
@@ -213,15 +261,17 @@ struct ToolLine {
     var added: NSAttributedString?
     var deleted: NSAttributedString?
 
-    init(_ tool: ChatItem.Tool, environment: TextEnvironment?) {
+    /// `quiet`: one grey sentence, as a tool section draws its call: a
+    /// failure and an edit's counts in the same grey as the rest.
+    init(_ tool: ChatItem.Tool, environment: TextEnvironment?, quiet: Bool = false) {
         self.tool = tool
         words = ToolWords(tool)
-        ink = tool.failed ? Palette.activityFailedLine : Palette.textSecondary
+        ink = tool.failed && !quiet ? Palette.activityFailedLine : Palette.textSecondary
         verb = ChatTextStyles.activityVerb.string(words.verb, color: ink, lineBreakMode: .byTruncatingTail, in: environment)
         let subjectStyle = words.mono ? ChatTextStyles.toolSubjectMono : ChatTextStyles.activityText
         subject = subjectStyle.string(words.subject, color: ink, lineBreakMode: .byTruncatingTail, in: environment)
-        added = words.added.map { ChatTextStyles.toolCount.string("+\(ToolWords.compact($0))", color: Palette.gitAddedText, in: environment) }
-        deleted = words.deleted.map { ChatTextStyles.toolCount.string("\u{2212}\(ToolWords.compact($0))", color: Palette.gitRemovedText, in: environment) }
+        added = words.added.map { ChatTextStyles.toolCount.string("+\(ToolWords.compact($0))", color: quiet ? ink : Palette.gitAddedText, in: environment) }
+        deleted = words.deleted.map { ChatTextStyles.toolCount.string("\u{2212}\(ToolWords.compact($0))", color: quiet ? ink : Palette.gitRemovedText, in: environment) }
     }
 
     func layout(_ key: ChatPlanner.Key) -> ToolRowLayout {
@@ -247,13 +297,17 @@ struct ToolLine {
         return items
     }
 
-    /// A long press copies what scrolled out of the line.
-    func hits(_ layout: ToolRowLayout) -> [ChatHit] {
-        words.subject.isEmpty ? [] : [ChatHit(frame: CGRect(origin: .zero, size: layout.size), action: .copyMenu(words.subject), hold: true)]
+    /// A tap opens the call's own screen (`AgentToolViewController`); a
+    /// long press copies what scrolled out of the line.
+    func hits(_ layout: ToolRowLayout, id: String) -> [ChatHit] {
+        let line = CGRect(origin: .zero, size: layout.size)
+        var hits = [ChatHit(frame: line, action: .openMessage(id))]
+        if !words.subject.isEmpty { hits.append(ChatHit(frame: line, action: .copyMenu(words.subject), hold: true)) }
+        return hits
     }
 
     var spoken: String {
-        tool.running ? Strings.Turns.isRunning(ToolWords.humanize(tool.name)) + ", " + words.subject : "\(words.verb) \(words.subject)"
+        tool.running ? Strings.Turns.isRunning(ToolWords.humanize(tool.name)) + ", " + words.subject : [words.verb, words.subject].filter { !$0.isEmpty }.joined(separator: " ")
     }
 }
 
@@ -263,7 +317,50 @@ extension ChatPlanner {
     static func tool(_ tool: ChatItem.Tool, id: String, key: Key) -> ChatRowPlan {
         let line = ToolLine(tool, environment: key.environment)
         let layout = line.layout(key)
-        return ChatRowPlan(id: id, size: layout.size, items: line.draw(layout), hits: line.hits(layout), accessibilityLabel: line.spoken)
+        return ChatRowPlan(id: id, size: layout.size, items: line.draw(layout), hits: line.hits(layout, id: id), accessibilityLabel: line.spoken)
+    }
+
+    /// A run of tool calls as one grey line (Group tool calls,
+    /// `AgentToolSection`): while it runs, its latest call, which a tap
+    /// opens; once over, what it was made of and how long it took. A run
+    /// of one call stays that call's line. The line is a call's row
+    /// whatever it shows, so nothing around it moves (`ChatToolLine`).
+    static func section(_ section: ChatItem.Section, id: String, key: Key) -> ChatRowPlan {
+        let environment = key.environment
+        let ink = Palette.textSecondary
+        guard section.sums else {
+            guard case .tool(let tool) = section.latest.role else { return ChatRowPlan(id: id, size: CGSize(width: key.width, height: 0), items: []) }
+            let line = ToolLine(tool, environment: environment, quiet: true)
+            let layout = line.layout(key)
+            var runs: [ChatToolLine.Run] = []
+            func run(_ string: NSAttributedString?, _ frame: CGRect?) {
+                guard let string, let frame, frame.width > 0, string.length > 0 else { return }
+                runs.append(.init(text: ChatTextLayout(string, width: frame.width, maxLines: 1), frame: frame))
+            }
+            run(line.verb, layout.verb)
+            run(line.subject, layout.text)
+            run(line.added, layout.added)
+            run(line.deleted, layout.deleted)
+            // A call left running when its turn stopped is not still going.
+            let glyph: ChatToolLine.Glyph = section.live && tool.running ? .spinner(ink) : .icon(line.words.glyph, ink)
+            let shown = ChatToolLine(row: id, shows: section.latest.id, live: section.live, glyph: glyph, glyphFrame: layout.glyph, runs: runs)
+            return ChatRowPlan(id: id, size: layout.size, items: [.toolLine(shown, frame: CGRect(origin: .zero, size: layout.size))],
+                               hits: line.hits(layout, id: section.latest.id), accessibilityLabel: line.spoken)
+        }
+        let kinds = ChatItem.Section.kinds(section.members.compactMap { if case .tool(let tool) = $0.role { ToolWords.kind(tool) } else { nil } }).joined(separator: " · ")
+        // A run over within the second says no time rather than "0s".
+        let time = section.durationMs.flatMap { $0 >= 1_000 ? " · " + ChatItem.TurnEnd.duration($0) : nil }
+        let kindsText = ChatTextStyles.activityText.string(kinds, color: ink, lineBreakMode: .byTruncatingTail, in: environment)
+        let timeText = time.map { ChatTextStyles.activityText.string($0, color: ink, lineBreakMode: .byClipping, in: environment) }
+        let layout = ToolSectionLayout(
+            width: key.width, maxContentWidth: key.maxContentWidth,
+            kindsWidth: ChatTextLayout(unwrapped: kindsText).size.width, durationWidth: timeText.map { ChatTextLayout(unwrapped: $0).size.width }
+        )
+        var runs = [ChatToolLine.Run(text: ChatTextLayout(kindsText, width: layout.kinds.width, maxLines: 1), frame: layout.kinds)]
+        if let timeText, let frame = layout.duration { runs.append(.init(text: ChatTextLayout(timeText, width: frame.width, maxLines: 1), frame: frame)) }
+        let shown = ChatToolLine(row: id, shows: "summary", live: false, glyph: .icon(.ionicons("flash-outline"), ink), glyphFrame: layout.glyph, runs: runs)
+        return ChatRowPlan(id: id, size: layout.size, items: [.toolLine(shown, frame: CGRect(origin: .zero, size: layout.size))],
+                           hits: [], accessibilityLabel: kinds + (time ?? ""))
     }
 
     /// A call that showed the person something (desktop's media and
@@ -278,7 +375,7 @@ extension ChatPlanner {
             return result.body
         }
         let spoken = [line.spoken, body.accessibilityLabel ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
-        return ChatRowPlan(id: item.id, size: body.size, items: line.draw(row) + body.items, hits: body.hits + line.hits(row), accessibilityLabel: spoken, proposals: body.proposals)
+        return ChatRowPlan(id: item.id, size: body.size, items: line.draw(row) + body.items, hits: body.hits + line.hits(row, id: item.id), accessibilityLabel: spoken, proposals: body.proposals)
     }
 
     /// The words desktop's `TurnSummary` ends a turn with, by its reason.
@@ -326,8 +423,10 @@ extension ChatPlanner {
     }
 
     /// A question the agent asked (`QuestionLayout`): pending, its options
-    /// to tick and Submit, shimmering while the answer goes; answered, what
-    /// was answered under each prompt.
+    /// to tick and Submit, shimmering while the answer goes; answered, the
+    /// same form as it was filled in, the same size, its picks ticked,
+    /// nothing to tap. Words typed in the composer instead are a message of
+    /// their own, not part of the form.
     static func question(_ ask: ChatItem.Ask, id: String, key: Key) -> ChatRowPlan {
         typealias M = QuestionLayout.Metrics
         let environment = key.environment
@@ -340,7 +439,7 @@ extension ChatPlanner {
             var header: MeasuredText
             var rule: MeasuredText
             var question: MeasuredText
-            var choices: [(label: MeasuredText, description: MeasuredText?, picked: Bool, option: Int?)]
+            var choices: [(label: MeasuredText, description: MeasuredText?, picked: Bool)]
         }
         var drafted: [Drafted] = []
         var spoken: [String] = []
@@ -348,30 +447,23 @@ extension ChatPlanner {
             let options = prompt.options ?? []
             let header = text(prompt.header ?? "", ChatTextStyles.questionHeader, Palette.textSecondary, lines: 1)
             let values = answered ? (ask.question.answers?[prompt.id] ?? []) : (ask.picked[prompt.id] ?? [])
-            let ruleText = answered ? (values.isEmpty ? Strings.Turns.noAnswer : Strings.Turns.answered)
-                : (prompt.multiSelect ?? false ? Strings.Turns.chooseAny : Strings.Turns.chooseOne)
+            // Answered, the rule stays as it was: the form keeps its words and its size.
+            let ruleText = prompt.multiSelect ?? false ? Strings.Turns.chooseAny : Strings.Turns.chooseOne
             let rule = text(ruleText, ChatTextStyles.questionRule, Palette.textSecondary, lines: 1)
             let question = text(prompt.question, ChatTextStyles.questionPrompt, Palette.text)
-            var choices: [(label: MeasuredText, description: MeasuredText?, picked: Bool, option: Int?)] = []
-            if answered {
-                for value in values.isEmpty ? [Strings.Turns.noAnswer] : values {
-                    let description = options.first { $0.label == value }?.description.flatMap { $0.isEmpty ? nil : $0 }
-                    choices.append((text(value, ChatTextStyles.questionAnswer, Palette.text), description.map { text($0, ChatTextStyles.questionDescription, Palette.textSecondary) }, false, nil))
-                }
-            } else {
-                for (index, option) in options.enumerated() {
-                    let description = option.description.flatMap { $0.isEmpty ? nil : $0 }
-                    choices.append((text(option.label, ChatTextStyles.questionOption, Palette.text), description.map { text($0, ChatTextStyles.questionDescription, Palette.textSecondary) }, values.contains(option.label), index))
-                }
+            var choices: [(label: MeasuredText, description: MeasuredText?, picked: Bool)] = []
+            for option in options {
+                let description = option.description.flatMap { $0.isEmpty ? nil : $0 }
+                choices.append((text(option.label, ChatTextStyles.questionOption, Palette.text), description.map { text($0, ChatTextStyles.questionDescription, Palette.textSecondary) }, values.contains(option.label)))
             }
             drafted.append(Drafted(header: header, rule: rule, question: question, choices: choices))
             spoken.append([prompt.header, ruleText, prompt.question].compactMap { $0 }.joined(separator: ", "))
-            spoken += answered ? values : options.map(\.label)
+            spoken += options.map(\.label)
         }
         let button = text(Strings.Turns.submit, ChatTextStyles.questionButton, Palette.text, lines: 1)
         var failure: MeasuredText?
         if case .failed(let reason) = ask.phase {
-            failure = text("\(Strings.Turns.answerNotSent): \(reason)", ChatTextStyles.questionRule, Palette.statusError)
+            failure = text("\(Strings.Turns.answerNotSent): \(reason)", ChatTextStyles.questionRule, Palette.statusError, lines: 1)
         }
         let layout = QuestionLayout(
             width: key.width, maxContentWidth: key.maxContentWidth,
@@ -381,69 +473,60 @@ extension ChatPlanner {
                     choices: draft.choices.map { QuestionLayout.Choice(label: $0.label.measurable, description: $0.description?.measurable) }
                 )
             },
-            buttonLabel: answered ? nil : button.layout(width: 10_000).size.width,
+            buttonLabel: button.layout(width: 10_000).size.width,
             note: failure?.measurable
         )
         var items: [ChatDrawItem] = []
         var hits: [ChatHit] = []
-        // The options stay readable while the answer goes, quieter.
-        let optionAlpha: CGFloat = sending ? Palette.questionPendingAlpha : 1
+        // While the answer goes and once it went, only the controls quieten:
+        // the checkboxes here and Submit below; the words stay as they were.
+        let boxAlpha: CGFloat = sending || answered ? Palette.questionPendingAlpha : 1
         for (draft, placed) in zip(drafted, layout.prompts) {
             if placed.header.width > 0 { items.append(.text(draft.header.layout(for: placed.header), placed.header)) }
             items.append(.text(draft.rule.layout(for: placed.rule), placed.rule))
             items.append(.text(draft.question.layout(for: placed.question), placed.question))
             for (choice, frame) in zip(draft.choices, placed.choices) {
-                if answered {
-                    items.append(.box(ChatBox(frame: frame.frame, fill: Palette.questionSelected, radius: M.radius, alpha: Palette.questionAnsweredAlpha)))
-                } else if choice.picked {
-                    items.append(.box(ChatBox(frame: frame.frame, fill: Palette.questionSelected, radius: M.radius, alpha: Palette.questionPickedAlpha * optionAlpha)))
+                if choice.picked {
+                    items.append(.box(ChatBox(frame: frame.box, fill: Palette.radioActive, border: Palette.radioActive, borderWidth: 1, radius: M.radius, alpha: boxAlpha)))
+                    items.append(.icon(.ionicons("checkmark-outline"), size: 14, frame: frame.box, tint: Palette.questionCheck))
+                } else {
+                    items.append(.box(ChatBox(frame: frame.box, fill: Palette.questionBox, border: Palette.radioInactive, borderWidth: 1, radius: M.radius, alpha: boxAlpha)))
                 }
-                if let box = frame.box {
-                    if choice.picked {
-                        items.append(.box(ChatBox(frame: box, fill: Palette.radioActive, border: Palette.radioActive, borderWidth: 1, radius: M.radius, alpha: optionAlpha)))
-                        items.append(.icon(.ionicons("checkmark-outline"), size: 14, frame: box, tint: Palette.questionCheck))
-                    } else {
-                        items.append(.box(ChatBox(frame: box, fill: Palette.questionBox, border: Palette.radioInactive, borderWidth: 1, radius: M.radius, alpha: optionAlpha)))
-                    }
-                }
-                let label = choice.label.layout(for: frame.label)
-                items.append(.text(optionAlpha < 1 ? label.dimmed(optionAlpha) : label, frame.label))
+                items.append(.text(choice.label.layout(for: frame.label), frame.label))
                 if let description = choice.description, let placedDescription = frame.description {
-                    let drawn = description.layout(for: placedDescription)
-                    items.append(.text(optionAlpha < 1 ? drawn.dimmed(optionAlpha) : drawn, placedDescription))
+                    items.append(.text(description.layout(for: placedDescription), placedDescription))
                 }
             }
         }
-        // Each option answers a tap, by its prompt.
+        // Each option answers a tap, by its prompt, until the answer goes.
         for (prompt, placed) in zip(ask.question.questions, layout.prompts) where !answered && !sending {
             for (index, frame) in placed.choices.enumerated() {
                 hits.append(ChatHit(frame: frame.frame, action: .questionOption(toolId: id, questionId: prompt.id, option: index)))
             }
         }
         if let failure, let frame = layout.note { items.append(.text(failure.layout(for: frame), frame)) }
-        if let frame = layout.button {
-            let ready = ask.complete && !sending
-            let alpha = ready || sending ? 1 : Palette.questionDisabledAlpha
-            items.append(.box(ChatBox(frame: frame, fill: Palette.questionButton, border: Palette.questionButtonBorder, borderWidth: 1, radius: frame.height / 2, alpha: alpha)))
-            let label = button.layout(width: 10_000)
-            let labelFrame = CGRect(x: frame.midX - label.size.width / 2, y: frame.midY - label.size.height / 2, width: label.size.width, height: label.size.height)
-            if sending {
-                // Desktop's pending Submit: the label stays, shimmering.
-                func shimmered(_ color: ColorToken) -> ChatTextLayout {
-                    text(Strings.Turns.submit, ChatTextStyles.questionButton, color, lines: 1).layout(width: 10_000)
-                }
-                let ground = Palette.questionButton
-                items.append(.shimmer(ChatShimmerText(
-                    ink: label,
-                    rest: shimmered(Shimmer.rest(.lift, ink: Palette.text, ground: ground)),
-                    band: shimmered(Shimmer.highlight(.lift, ink: Palette.text, ground: ground))
-                ), frame: labelFrame))
-            } else {
-                items.append(.text(alpha < 1 ? label.dimmed(alpha) : label, labelFrame))
+        let frame = layout.button
+        let ready = ask.complete && !sending && !answered
+        let alpha = ready || sending ? 1 : Palette.questionDisabledAlpha
+        items.append(.box(ChatBox(frame: frame, fill: Palette.questionButton, border: Palette.questionButtonBorder, borderWidth: 1, radius: frame.height / 2, alpha: alpha)))
+        let label = button.layout(width: 10_000)
+        let labelFrame = CGRect(x: frame.midX - label.size.width / 2, y: frame.midY - label.size.height / 2, width: label.size.width, height: label.size.height)
+        if sending {
+            // Desktop's pending Submit: the label stays, shimmering.
+            func shimmered(_ color: ColorToken) -> ChatTextLayout {
+                text(Strings.Turns.submit, ChatTextStyles.questionButton, color, lines: 1).layout(width: 10_000)
             }
-            if ready { hits.insert(ChatHit(frame: frame.insetBy(dx: -8, dy: -8), action: .questionSubmit(toolId: id)), at: 0) }
-            spoken.append(Strings.Turns.submit)
+            let ground = Palette.questionButton
+            items.append(.shimmer(ChatShimmerText(
+                ink: label,
+                rest: shimmered(Shimmer.rest(.lift, ink: Palette.text, ground: ground)),
+                band: shimmered(Shimmer.highlight(.lift, ink: Palette.text, ground: ground))
+            ), frame: labelFrame))
+        } else {
+            items.append(.text(alpha < 1 ? label.dimmed(alpha) : label, labelFrame))
         }
+        if ready { hits.insert(ChatHit(frame: frame.insetBy(dx: -8, dy: -8), action: .questionSubmit(toolId: id)), at: 0) }
+        spoken.append(Strings.Turns.submit)
         return ChatRowPlan(id: id, size: layout.size, items: items, hits: hits, accessibilityLabel: spoken.joined(separator: "\n"))
     }
 }

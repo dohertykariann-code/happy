@@ -66,6 +66,18 @@ public final class ShellViewController: UIViewController {
     /// display-mode changes until it settles are the split's, not the
     /// person's.
     private var resizing = false
+    /// The voice call's bar across the window's top (`CallController`), and
+    /// whether it shows. While it does, the content's safe area starts at its foot.
+    let callBar = CallBarView()
+    private(set) var callBarShown = false
+    /// The bar's own window, over whatever the app presents (`CallBarWindow`).
+    private var callWindow: CallBarWindow?
+    private lazy var callPresentations = CallPresentations(bar: callBar, root: { [weak self] in self }, foot: { [weak self] in
+        guard let self, self.callBarShown else { return 0 }
+        return self.callBar.barHeight
+    })
+    /// What fills the window under the bar: `phone` or the split.
+    private var content: UIViewController?
 
     /// `splits`: hold the split view, as an iPad does. A test can ask for
     /// it on any device.
@@ -86,9 +98,16 @@ public final class ShellViewController: UIViewController {
         fatalError("init(coder:) is not supported")
     }
 
-    public override var childForStatusBarStyle: UIViewController? { isExpanded ? main : phone }
+    public override var childForStatusBarStyle: UIViewController? { callBarShown ? nil : isExpanded ? main : phone }
+    /// White over the call's bar.
+    public override var preferredStatusBarStyle: UIStatusBarStyle { callBarShown ? .lightContent : .default }
     public override var childForStatusBarHidden: UIViewController? { isExpanded ? main : phone }
     public override var childForHomeIndicatorAutoHidden: UIViewController? { isExpanded ? main : phone }
+    /// A phone's stack decides, so a screen held upright there
+    /// (`portraitOnPhone`) holds the window upright; a tablet turns freely.
+    public override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        split == nil ? phone.supportedInterfaceOrientations : super.supportedInterfaceOrientations
+    }
 
     public override func viewDidLoad() {
         super.viewDidLoad()
@@ -132,6 +151,104 @@ public final class ShellViewController: UIViewController {
         child.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(child.view)
         child.didMove(toParent: self)
+        content = child
+        callBar.isHidden = true
+    }
+
+    /// The window the bar is drawn in, made with the first call.
+    private func barWindow() -> CallBarWindow? {
+        if let callWindow { return callWindow }
+        guard let scene = view.window?.windowScene else { return nil }
+        let window = CallBarWindow(scene: scene, bar: callBar)
+        window.host.onLayout = { [weak self] in self?.placeCallBar() }
+        callWindow = window
+        return window
+    }
+
+    // MARK: The call's bar
+
+    /// Slides the call's bar in from above the window, or back out, while
+    /// the top of the content's safe area moves down to its foot or back,
+    /// on the same curve, and nothing else of the content: Telegram's in-call
+    /// status bar (adapted from Telegram-iOS
+    /// `Display/Source/Navigation/NavigationController.swift`,
+    /// `setForceInCallStatusBar`), the navigation bar pushed down with the
+    /// rest rather than covered. Reduce Motion fades it instead.
+    func setCallBarShown(_ shown: Bool, animated: Bool) {
+        guard shown != callBarShown else { return }
+        callBarShown = shown
+        let window = barWindow()
+        window?.host.shown = shown
+        if shown { window?.isHidden = false }
+        placeCallBar()
+        let hidden = CGAffineTransform(translationX: 0, y: CallBarMotion.hiddenOffset(barHeight: callBar.barHeight))
+        let slides = animated && !UIAccessibility.isReduceMotionEnabled
+        if shown {
+            callBar.isHidden = false
+            callBar.transform = slides ? hidden : .identity
+            callBar.alpha = slides || !animated ? 1 : 0
+        }
+        let changes = {
+            self.callBar.transform = shown || !slides ? .identity : hidden
+            if !slides { self.callBar.alpha = shown ? 1 : 0 }
+            self.layoutCallBar()
+            self.layOutStacks()
+            self.setNeedsStatusBarAppearanceUpdate()
+            // What is presented over the app moves with the rest.
+            self.callPresentations.setActive(shown)
+        }
+        let done: (Bool) -> Void = { _ in
+            guard !self.callBarShown else { return }
+            self.callBar.isHidden = true
+            self.callBar.transform = .identity
+            self.callBar.alpha = 1
+            self.callWindow?.isHidden = true
+        }
+        guard animated, view.window != nil else {
+            changes()
+            done(true)
+            return
+        }
+        UIView.animate(withDuration: CallBarMotion.duration, delay: 0, options: [.curveEaseInOut, .beginFromCurrentState], animations: changes, completion: done)
+    }
+
+    /// The bar at the window's top, from the window's own safe area and
+    /// status bar, and the content's safe area from its foot down
+    /// (`CallBarLayout.contentTopInset`).
+    private func layoutCallBar() {
+        guard let content else { return }
+        placeCallBar()
+        let top = callBarShown ? CallBarLayout.contentTopInset(barHeight: callBar.barHeight, safeTop: view.safeAreaInsets.top) : 0
+        if content.additionalSafeAreaInsets.top != top { content.additionalSafeAreaInsets.top = top }
+        if callBarShown { callPresentations.update() }
+    }
+
+    /// The content laid out under its new safe-area top, each stack twice:
+    /// UIKit moves a stack's bar in one pass but gives its screen the safe
+    /// area under the bar only in the next, from where the bar was, so a
+    /// bar going away left the screen's top as low as under it, and home's
+    /// rows with it.
+    private func layOutStacks() {
+        content?.view.layoutIfNeeded()
+        for navigation in [phone, sidebar, main, secondary] where navigation.viewIfLoaded?.window != nil {
+            navigation.view.setNeedsLayout()
+            navigation.view.layoutIfNeeded()
+        }
+    }
+
+    /// The bar alone, where it is when shown; a transform slides it.
+    private func placeCallBar() {
+        let bounds = view.bounds
+        let landscape = bounds.width > bounds.height
+        callBar.environment = CallBarView.Environment(
+            safeArea: LayoutInsets(view.safeAreaInsets),
+            statusBar: view.window?.windowScene?.statusBarManager?.statusBarFrame.height ?? view.safeAreaInsets.top,
+            compactWidth: traitCollection.horizontalSizeClass == .compact,
+            landscape: landscape
+        )
+        let waves = CGRect(x: 0, y: 0, width: bounds.width, height: callBar.barHeight + CallWaves.overhang)
+        callBar.bounds = CGRect(origin: .zero, size: waves.size)
+        callBar.center = CGPoint(x: waves.midX, y: waves.midY)
     }
 
     // MARK: The one stack
@@ -152,9 +269,17 @@ public final class ShellViewController: UIViewController {
             main.setViewControllers(columns.main, animated: animated && sameRoot)
         } else {
             phone.setViewControllers(stack, animated: animated)
+            PhoneDrawer.follow(phone, root: stack.first)
         }
         updateMode()
         followMainPanel()
+    }
+
+    /// The agent connection's home the stack is over: its root, or, on an
+    /// iPhone, the one behind the place its drawer made the root.
+    var agentHome: AgentHomeViewController? {
+        if let home = stack.first as? AgentHomeViewController { return home }
+        return isExpanded ? nil : PhoneDrawer.home(of: phone)
     }
 
     /// The screen on top: the main panel's (its placeholder, with nothing
@@ -226,9 +351,44 @@ public final class ShellViewController: UIViewController {
     /// The sidebar's selection follows the main panel's root.
     private func followMainPanel() {
         placeToggle()
+        updateTopEdges()
         let root = isExpanded ? main.viewControllers.first.flatMap { $0 === placeholder ? nil : $0 } : nil
         let home = isExpanded ? sidebar.viewControllers.first : phone.viewControllers.first
         (home as? MainPanelFollowing)?.mainPanelDidShow(root)
+    }
+
+    // MARK: The main panel's top edge
+
+    /// The scroll views whose soft top edge this shell turned off.
+    private let unshadedEdges = NSHashTable<UIScrollView>.weakObjects()
+
+    /// iOS 26 shades a scroll view's top softly under its bar, but only
+    /// across the scroll view: in the main panel that is the panel, which
+    /// starts where the floating sidebar ends, so the shade stopped in a
+    /// hard line above the sidebar. While the sidebar floats beside them
+    /// the main panel's screens go without it, and their top is the
+    /// column's own ground right across; the chats keep their own header
+    /// fade (`HeaderScrimView`). With the sidebar hidden or the window a
+    /// phone's, the panel is the whole width and the shade comes back.
+    private func updateTopEdges() {
+        guard #available(iOS 26.0, *) else { return }
+        let shown = showsSidebar ? main.viewControllers.flatMap { Self.topScrollViews(in: $0.viewIfLoaded) } : []
+        for scroll in unshadedEdges.allObjects where !shown.contains(where: { $0 === scroll }) {
+            scroll.topEdgeEffect.isHidden = false
+            unshadedEdges.remove(scroll)
+        }
+        for scroll in shown where !scroll.topEdgeEffect.isHidden {
+            scroll.topEdgeEffect.isHidden = true
+            unshadedEdges.add(scroll)
+        }
+    }
+
+    /// The outermost scroll views in `view`: a scroll view's own are its
+    /// content, under no bar.
+    private static func topScrollViews(in view: UIView?) -> [UIScrollView] {
+        guard let view else { return [] }
+        if let scroll = view as? UIScrollView { return [scroll] }
+        return view.subviews.flatMap { topScrollViews(in: $0) }
     }
 
     // MARK: Mode
@@ -253,6 +413,7 @@ public final class ShellViewController: UIViewController {
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        layoutCallBar()
         syncStacks()
     }
 
@@ -309,6 +470,7 @@ public final class ShellViewController: UIViewController {
         leave(sidebar, main)
         phone.setViewControllers(stack, animated: false)
         placeToggle()
+        updateTopEdges()
         (stack.first as? MainPanelFollowing)?.mainPanelDidShow(nil)
         setNeedsStatusBarAppearanceUpdate()
     }
@@ -383,6 +545,9 @@ extension ShellViewController: UISplitViewControllerDelegate {
     }
 
     public func splitViewController(_ svc: UISplitViewController, willChangeTo displayMode: UISplitViewController.DisplayMode) {
+        // The sidebar coming or going, whoever moved it: the main panel's
+        // top edge follows once the mode has changed.
+        DispatchQueue.main.async { [weak self] in self?.updateTopEdges() }
         guard isExpanded, !rewriting, !resizing, !svc.isCollapsed else { return }
         // The sidebar's button, ⌃⌘S or the swipe: the person's choice.
         switch displayMode {
@@ -400,12 +565,15 @@ extension ShellViewController: UISplitViewControllerDelegate {
 extension ShellViewController: UINavigationControllerDelegate {
     public func navigationController(_ navigationController: UINavigationController, willShow viewController: UIViewController, animated: Bool) {
         Self.minimalBackButtons(in: navigationController)
+        // Before the screen slides in, so its top never flashes the shade.
+        if navigationController === main { updateTopEdges() }
     }
 
     public func navigationController(_ navigationController: UINavigationController, didShow viewController: UIViewController, animated: Bool) {
         // An interactive pop that was cancelled ends here on the screen it
         // started from.
         if navigationController === main { followMainPanel() }
+        CallController.shared.topDidChange()
     }
 
     /// Every screen in the stack, legacy and agent alike, is gone back to
@@ -518,8 +686,18 @@ enum MainPanelKey {
         if let chat = controller as? ChatViewController, !chat.shownAgentId.isEmpty { return "agent:\(chat.shownAgentId)" }
         if controller is SettingsViewController { return "settings" }
         if controller is ArtifactsViewController { return "artifacts" }
+        if controller is FeedViewController { return "feed" }
         return nil
     }
+}
+
+/// A screen whose own content takes the back swipe while it has somewhere
+/// to go back to: the browser, with history. UIKit's pop doesn't begin
+/// then, so the swipe goes back a page; on the first page it closes the
+/// screen as everywhere else.
+@MainActor
+protocol TakesBackSwipe: AnyObject {
+    var takesBackSwipe: Bool { get }
 }
 
 /// UIKit's own swipe back, kept wherever there is something to go back
@@ -553,6 +731,7 @@ final class PopGestureDelegate: NSObject, UIGestureRecognizerDelegate {
     func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
         guard let navigation else { return false }
         var begins = navigation.viewControllers.count > 1 && navigation.transitionCoordinator == nil
+            && !(navigation.topViewController.map(Self.takesBackSwipe) ?? false)
         if #available(iOS 26.0, *), gesture === navigation.interactiveContentPopGestureRecognizer {
             // Unlike the edge recognizer, the content pan can begin anywhere.
             // Leave vertical scrolling and the opposite direction to content.
@@ -605,7 +784,13 @@ final class PopGestureDelegate: NSObject, UIGestureRecognizerDelegate {
         isContent(gesture) ? contentSystem : edgeSystem
     }
 
-    private static func isScrollPan(_ gesture: UIGestureRecognizer) -> Bool {
+    /// Whether `controller`, or a screen inside it, goes back on its own.
+    private static func takesBackSwipe(_ controller: UIViewController) -> Bool {
+        if let owner = controller as? TakesBackSwipe, owner.takesBackSwipe { return true }
+        return controller.children.contains(where: takesBackSwipe)
+    }
+
+    static func isScrollPan(_ gesture: UIGestureRecognizer) -> Bool {
         if let scroll = gesture.view as? UIScrollView { return gesture === scroll.panGestureRecognizer }
         return (gesture.view?.superview as? UltraScrollView)?.contentView === gesture.view
     }

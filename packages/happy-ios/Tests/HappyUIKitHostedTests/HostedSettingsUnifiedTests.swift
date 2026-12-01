@@ -33,7 +33,7 @@ private struct Unreachable: AgentTransport {
 
 /// One Settings for both kinds of profile: a computer's page and a Happy
 /// account's in the same order and the same cards, Support us on both,
-/// Voice and Backup & Restore in settings' cards, and no connected
+/// Backup & Restore in settings' cards, and no connected
 /// services or Manage Accounts left. Pictures go to the repository's
 /// `.context/evidence/settings-unified`.
 @MainActor
@@ -143,21 +143,23 @@ final class HostedSettingsUnifiedTests: XCTestCase {
         XCTAssertEqual(settings.shownRowIDs, [
             ["account:\(id)", SettingsIndex.connectAgent.id],
             ["account", "backup-restore"],
-            ["appearance", "language", "voice", "agents", "data-storage"],
+            ["appearance", "language", "agent-voice", "agents", "data-storage"],
             ["scan-terminal", "enter-terminal"],
             ["support-us"],
+            [SettingsIndex.privacySettings.id],
             SettingsIndex.aboutRows.map(\.id),
             ["sign-out"],
         ])
         // What home's search knows is what the page shows, in its order,
-        // with Data and Storage's Connection after Data and Storage.
+        // with Data and Storage's Connection after Data and Storage and
+        // Privacy's Analytics after Privacy.
         var page = Array(settings.shownRowIDs.dropFirst().dropLast().joined())
         page.insert(SettingsIndex.connection.id, at: try XCTUnwrap(page.firstIndex(of: SettingsIndex.dataStorage.id)) + 1)
+        page.insert(SettingsIndex.analytics.id, at: try XCTUnwrap(page.firstIndex(of: SettingsIndex.privacySettings.id)) + 1)
         XCTAssertEqual(SettingsIndex.happyAccount.map(\.id), page)
         for gone in Self.removed { XCTAssertNil(settings.shownRow(gone), "\(gone) is still on the page") }
         // Signing it out is its row's hold too, as Manage Accounts did.
         XCTAssertEqual(settings.shownRow("account:\(id)")?.menu.map(\.title), [Strings.signOut])
-        XCTAssertEqual(settings.shownRow("voice")?.title, Strings.Voice.title)
         XCTAssertFalse(AccountSwitcher(context: context, controller: settings).menuElements().contains { menu in
             (menu as? UIMenu)?.children.contains { ($0 as? UIAction)?.identifier.rawValue == "account-manage" || ($0 as? UIAction)?.title == "Manage Accounts" } == true
         }, "the switcher still offers Manage Accounts")
@@ -181,32 +183,55 @@ final class HostedSettingsUnifiedTests: XCTestCase {
 
         XCTAssertEqual(settings.shownRowIDs, [
             ["account:\(computer)", "account:\(happy)", SettingsIndex.connectAgent.id],
-            ["profile"],
-            ["appearance", "data-storage"],
-            ["support-us"],
+            ["appearance", "profile", "agent-voice", "data-storage"],
+            ["support-boba"],
+            ["agents", "usage", "system-monitor"],
+            [SettingsIndex.privacySettings.id],
             SettingsIndex.aboutRows.map(\.id),
             ["disconnect"],
         ])
-        // Voice runs on a Happy account's server and sessions; a computer
-        // has neither, so its page has no Voice that would do nothing.
-        XCTAssertNil(settings.shownRow("voice"))
         for gone in Self.removed { XCTAssertNil(settings.shownRow(gone), "\(gone) is still on the page") }
         XCTAssertEqual(settings.shownRow("account:\(computer)")?.menu.map(\.title), [Strings.disconnect])
-        XCTAssertTrue(SettingsIndex.computer.contains(SettingsIndex.supportUs))
+        // Support Happy's boba row is its Support us; no second one.
+        XCTAssertFalse(SettingsIndex.computer.contains(SettingsIndex.supportUs))
+        XCTAssertNil(settings.shownRow("support-us"))
 
         try await capture(window, "settings-computer")
         withExtendedLifetime((navigation, account)) {}
     }
 
-    func testSupportUsOpensFromBothKindsOfPage() async throws {
+    /// Usage closes Agents on every agent connection and pushes its page.
+    func testUsageOpensFromAComputersPage() async throws {
         let (account, context, computers) = try await rig(computers: 1)
-        for computer in [nil, computers.first] {
-            let settings = SettingsViewController(context: context, computer: computer)
+        let settings = SettingsViewController(context: context, computer: try XCTUnwrap(computers.first))
+        let (navigation, _) = try await host(settings)
+        let shown = try await until { settings.shownRow(SettingsIndex.usage.id) != nil }
+        XCTAssertTrue(shown, "no Usage row: \(settings.shownRowIDs)")
+        XCTAssertEqual(settings.shownRow(SettingsIndex.usage.id)?.title, "Usage")
+        settings.tapRow(SettingsIndex.usage.id)
+        let opened = try await until { navigation.topViewController is UsageViewController && navigation.transitionCoordinator == nil }
+        XCTAssertTrue(opened, "Usage didn't open: \(String(describing: navigation.topViewController))")
+        XCTAssertEqual(navigation.topViewController?.title, "Usage")
+        XCTAssertTrue(SettingsIndex.computer.contains(SettingsIndex.usage), "search doesn't find it")
+        withExtendedLifetime((navigation, account)) {}
+    }
+
+    /// A Happy account's Support us pushes its page; a computer's Support
+    /// Happy row pushes Support Happy's.
+    func testSupportOpensFromBothKindsOfPage() async throws {
+        let (account, context, computers) = try await rig(computers: 1)
+        let happy = try XCTUnwrap(account.session?.keys.anonID)
+        for (id, isComputer) in [(happy, false), (try XCTUnwrap(computers.first), true)] {
+            let settings = SettingsViewController(context: context, computer: id)
             let (navigation, window) = try await host(settings)
-            _ = try await until { settings.shownRow("support-us") != nil }
-            settings.tapRow("support-us")
-            let opened = try await until { navigation.topViewController is SupportUsViewController && navigation.transitionCoordinator == nil }
-            XCTAssertTrue(opened, "\(computer ?? "Happy account"): Support us didn't open")
+            let row = isComputer ? SettingsIndex.supportBoba.id : "support-us"
+            _ = try await until { settings.shownRow(row) != nil }
+            settings.tapRow(row)
+            let opened = try await until {
+                (isComputer ? navigation.topViewController is SupportViewController : navigation.topViewController is SupportUsViewController)
+                    && navigation.transitionCoordinator == nil
+            }
+            XCTAssertTrue(opened, "\(isComputer ? "computer" : "Happy account"): \(row) didn't open")
             window.isHidden = true
         }
         withExtendedLifetime(account) {}
@@ -256,57 +281,6 @@ final class HostedSettingsUnifiedTests: XCTestCase {
         page.tapRow("support-terms")
         let told = try await until { (page.presentedViewController as? UIAlertController)?.message == Strings.SupportUs.linkFailed }
         XCTAssertTrue(told)
-    }
-
-    // MARK: Voice
-
-    /// Voice's values are the account's synced settings, where
-    /// `VoiceContext` reads them when the microphone is pressed.
-    func testTheVoicePageKeepsItsValues() async throws {
-        let (account, context, _) = try await rig()
-        let session = try XCTUnwrap(account.session)
-        var latest = SettingsSnapshot()
-        let observation = session.store.observeSettings { latest = $0 }
-        let settings = SettingsViewController(context: context, computer: nil)
-        let (navigation, window) = try await host(settings)
-        _ = try await until { settings.shownRow("voice") != nil }
-        settings.tapRow("voice")
-        let opened = try await until { navigation.topViewController is VoiceSettingsViewController && navigation.transitionCoordinator == nil }
-        XCTAssertTrue(opened, "Voice didn't open: \(navigation.viewControllers)")
-        let voice = try XCTUnwrap(navigation.topViewController as? VoiceSettingsViewController)
-        _ = try await until { voice.shownRow("voice-usage-retry")?.action != nil }
-        XCTAssertEqual(voice.shownRowIDs, [["voice-usage-retry"], ["voice-upgrade"], ["voice-language"], ["voice-agent-id", "voice-direct"]])
-        XCTAssertEqual(voice.shownFooters.count, 4)
-
-        // A switch is kept.
-        XCTAssertEqual(voice.shownRow("voice-direct")?.isOn, false)
-        voice.shownRow("voice-direct")?.toggled?(true)
-        let kept = try await until { AccountSettings(latest).bool("voiceBypassToken") }
-        XCTAssertTrue(kept, "Direct Connection didn't reach the account's settings")
-        XCTAssertEqual(voice.shownRow("voice-direct")?.isOn, true)
-
-        // A language is kept, and shows on the page it came back to.
-        voice.tapRow("voice-language")
-        let languages = try await until { navigation.topViewController is VoiceLanguageViewController && navigation.transitionCoordinator == nil }
-        XCTAssertTrue(languages)
-        let list = try XCTUnwrap(navigation.topViewController as? VoiceLanguageViewController)
-        XCTAssertEqual(list.shownRowIDs.first?.count, VoiceLanguage.all.count)
-        list.tapRow("voice-language:de-DE")
-        let back = try await until { navigation.topViewController === voice && navigation.transitionCoordinator == nil }
-        XCTAssertTrue(back)
-        let chosen = try await until { AccountSettings(latest).string("voiceAssistantLanguage") == "de-DE" && voice.shownRow("voice-language")?.value == "Deutsch" }
-        XCTAssertTrue(chosen, "the language wasn't kept: \(String(describing: voice.shownRow("voice-language")?.value))")
-
-        // A page opened afresh reads them back.
-        let again = VoiceSettingsViewController(context: context, session: session)
-        again.loadsUsage = false
-        navigation.pushViewController(again, animated: false)
-        let reread = try await until { again.shownRow("voice-direct")?.isOn == true && again.shownRow("voice-language")?.value == "Deutsch" }
-        XCTAssertTrue(reread)
-        navigation.popViewController(animated: false)
-
-        try await capture(window, "voice")
-        withExtendedLifetime(observation) {}
     }
 
     // MARK: Account, Backup & Restore
@@ -372,7 +346,7 @@ final class HostedSettingsUnifiedTests: XCTestCase {
         _ = try await until { settings.shownRow("backup-restore") != nil }
         let search = try XCTUnwrap(settings.navigationItem.searchController)
         settings.willPresentSearchController(search)
-        for (query, id) in [("secret", "secret-key"), ("voice", "voice"), ("manage subscriptions", "manage-subscriptions"), ("link new", "link-device")] {
+        for (query, id) in [("secret", "secret-key"), ("manage subscriptions", "manage-subscriptions"), ("link new", "link-device")] {
             search.searchBar.text = query
             settings.updateSearchResults(for: search)
             XCTAssertTrue(settings.shownRowIDs.joined().contains(id), "\(query): \(settings.shownRowIDs)")

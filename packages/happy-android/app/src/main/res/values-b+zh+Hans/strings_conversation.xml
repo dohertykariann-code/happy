@@ -6,8 +6,6 @@
 <resources>
     <string name="conversation_details">聊天详情</string>
     <string name="conversation_offline">离线</string>
-    <string name="conversation_revoked">此设备已被移除</string>
-    <string name="conversation_update_required">需要更新</string>
     <string name="conversation_unavailable">此设备上无法使用此智能体连接。</string>
     <string name="conversation_empty">还没有消息。</string>
     <string name="conversation_read_only">此对话由另一个智能体驱动，无法接收消息。</string>
@@ -24,6 +22,7 @@
     <string name="conversation_tool_running">运行中</string>
     <string name="conversation_tool_failed">失败</string>
     <string name="conversation_from_agent">来自另一个智能体</string>
+    <string name="conversation_self_message">发给自己的消息</string>
     <string name="conversation_failure_resolved">已重试</string>
     <string name="conversation_compacting">正在压缩对话…</string>
     <string name="conversation_compacted">对话已压缩</string>
@@ -37,6 +36,17 @@
     <string name="conversation_permission_from">%1$s 请求权限</string>
     <string name="conversation_answer">回答</string>
     <string name="conversation_answer_placeholder">你的回答</string>
+    <string name="conversation_ask_choose_one">选择一项</string>
+    <string name="conversation_ask_choose_any">可多选</string>
+    <string name="conversation_ask_reply_in_composer">在消息框中回复</string>
+    <string name="conversation_ask_answered">已回答</string>
+    <string name="conversation_ask_no_answer">未回答</string>
+    <string name="conversation_ask_submit">提交</string>
+    <string name="conversation_ask_not_sent">回答未发送：%1$s</string>
+    <string name="conversation_command_gone">/%1$s 命令已不再可用。</string>
+    <string name="conversation_command_busy">现在无法运行 /%1$s。请在代理空闲后重试。</string>
+    <string name="conversation_command_kind_skill">技能</string>
+    <string name="conversation_command_kind_compaction">压缩</string>
     <string name="conversation_secret_name">此密钥的名称</string>
     <string name="conversation_secret_value_placeholder">值</string>
     <string name="conversation_secret_save">保存并回答</string>
@@ -73,21 +83,18 @@
     <string name="conversation_chief_unavailable">无法打开 Chief of Staff</string>
     <string name="conversation_chief_missing">此电脑上没有 Chief of Staff。</string>
     <string name="conversation_mode_permission">权限</string>
-    <string name="conversation_mode_model">模型</string>
-    <string name="conversation_mode_effort">思考强度</string>
     <string name="conversation_send">发送</string>
     <string name="conversation_stop">停止</string>
     <string name="conversation_attach_picture">添加图片</string>
     <string name="conversation_remove_picture">移除图片</string>
     <string name="conversation_composer_more">更多</string>
-    <string name="conversation_mode_label">模型 %1$s，思考强度 %2$s</string>
-    <string name="conversation_mode_label_model_only">模型 %1$s</string>
-    <string name="conversation_mode_permission_item">权限：%1$s</string>
     <string name="conversation_pictures_too_large_title">图片太大</string>
     <string name="conversation_pictures_too_large_message">这些图片加起来超出了一条消息的容量。请移除一些后再发送。</string>
     <string name="conversation_problem_refused">代理拒绝了此操作（%1$d）。</string>
     <string name="conversation_problem_unknown">出了点问题。</string>
     <string name="conversation_problem_pictures">无法读取要发送的图片。</string>
+    <string name="conversation_problem_files_unavailable">此服务器尚不支持附加文件。</string>
+    <string name="conversation_problem_file_too_large">%1$s 超过 25 MB，无法在此发送。</string>
     <string name="conversation_failure_signin_missing">%1$s 未登录。请运行 `%2$s`，然后重试。</string>
     <string name="conversation_failure_cannot_authenticate">%1$s 无法完成身份验证。请检查其登录设置，然后重试。</string>
     <string name="conversation_failure_usage_limit">已达到 %1$s 的使用上限。</string>
@@ -98,4 +105,10 @@
     <string name="conversation_failure_context_too_long">即使重置后，这个对话对 %1$s 来说也太长了。</string>
     <string name="conversation_failure_provider_disabled">%1$s 已关闭。请在设置中开启，然后重试。</string>
     <string name="conversation_failure_internal">出了点问题：%1$s</string>
+    <string name="conversation_editor_expand">展开</string>
+    <string name="conversation_editor_collapse">收起</string>
+    <string name="problem_forbidden">你没有执行此操作的权限。</string>
+    <string name="conversation_role_read_only">你可以阅读此对话，但你没有发送消息的权限。</string>
+    <string name="conversation_message_undisplayable">这条消息无法显示。</string>
+    <string name="conversation_report_bug">报告错误</string>
 </resources>

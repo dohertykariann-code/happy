@@ -2,13 +2,17 @@ package com.slopus.happy.browser
 
 import com.slopus.happy.agent.AgentClient
 import com.slopus.happy.connection.AgentConnectionException
+import com.slopus.happy.connection.RequestCategory
 import com.slopus.happy.connection.Transport
 import com.slopus.happy.connection.TransportResponse
 import com.slopus.happy.connection.TransportSocket
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.test.runTest
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -16,6 +20,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -83,7 +88,49 @@ class BrowserProxyTest {
                 val body = ByteArray(length).also { var read = 0; while (read < length) read += input.read(it, read, length - read) }
                 val target = text.substringBefore("\r\n").split(' ')[1]
                 val keepAlive = text.contains("Connection: keep-alive")
+                // A live artifact's proxy, and the destinations it opens: localhost:4191 is its dev server.
+                if (text.startsWith("CONNECT /v0/artifacts/live1/proxy ") || text.startsWith("CONNECT /v0/networks/host/proxy ") || text.startsWith("CONNECT localhost:4191 ") || text.startsWith("CONNECT cdn.example.com:80 ")) {
+                    output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
+                    output.flush()
+                    continue
+                }
+                if (text.startsWith("CONNECT secure.example:443 ")) {
+                    // TLS follows, which this daemon doesn't speak.
+                    output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
+                    output.flush()
+                    return
+                }
+                if (text.startsWith("CONNECT public.test:") || text.startsWith("CONNECT localhost:3128 ")) {
+                    // Happy Cloud's network carries only its loopback, and none of its reserved ports.
+                    val refusal = """{"error":"Destination not allowed","code":"destination_not_allowed"}"""
+                    output.write("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${refusal.length}\r\n\r\n$refusal".toByteArray())
+                    output.flush()
+                    return
+                }
+                if (text.startsWith("CONNECT localhost:4193 ")) {
+                    output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
+                    output.flush()
+                    continue
+                }
+                // Happy Cloud's twin to a port nothing listens on: it opens, then ends.
+                if (text.contains("Host: localhost:4193")) return
+                if (text.startsWith("CONNECT localhost:4192 ")) {
+                    output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
+                    output.flush()
+                    continue
+                }
                 when {
+                    text.contains("Host: localhost:4192") -> {
+                        // A dev server that lets an idle keep-alive go after one answer, as Node does after five seconds.
+                        val answer = "once:$target"
+                        output.write("HTTP/1.1 200 OK\r\nContent-Length: ${answer.length}\r\n\r\n$answer".toByteArray())
+                        output.flush()
+                        return
+                    }
+                    text.contains("Host: localhost:4191") || text.contains("Host: cdn.example.com") -> {
+                        val answer = "site:$target"
+                        output.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${answer.length}\r\n\r\n$answer".toByteArray())
+                    }
                     target.startsWith("/v0/artifacts/a1/api/echo") -> {
                         val answer = "echo:" + body.decodeToString()
                         output.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: ${answer.length}\r\n\r\n$answer".toByteArray())
@@ -114,8 +161,48 @@ class BrowserProxyTest {
         fun close() = server.close()
     }
 
+    /** A site the phone reaches itself, as `public.test` ([directs]): answers `phone:<target>`. */
+    private class Site {
+        val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+        val connections = AtomicInteger()
+        val url get() = "http://public.test:${server.localPort}"
+
+        init {
+            thread(isDaemon = true) {
+                while (true) {
+                    val socket = try {
+                        server.accept()
+                    } catch (_: Exception) {
+                        return@thread
+                    }
+                    connections.incrementAndGet()
+                    thread(isDaemon = true) {
+                        runCatching {
+                            socket.use {
+                                val input = it.getInputStream()
+                                while (true) {
+                                    val head = StringBuilder()
+                                    while (!head.endsWith("\r\n\r\n")) {
+                                        val byte = input.read()
+                                        if (byte < 0) return@use
+                                        head.append(byte.toChar())
+                                    }
+                                    val answer = "phone:" + head.toString().substringBefore("\r\n").split(' ')[1]
+                                    it.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: ${answer.length}\r\n\r\n$answer".toByteArray())
+                                    it.getOutputStream().flush()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fun close() = server.close()
+    }
+
     private class Sockets(val port: Int) : Transport {
-        override suspend fun request(method: String, path: String, credential: String, body: ByteArray?, headers: Map<String, String>): TransportResponse =
+        override suspend fun request(method: String, path: String, credential: String, body: ByteArray?, headers: Map<String, String>, category: RequestCategory): TransportResponse =
             throw AgentConnectionException(AgentConnectionException.Reason.Unavailable)
 
         override suspend fun socket(): TransportSocket = LocalSocket(Socket(InetAddress.getLoopbackAddress(), port))
@@ -128,15 +215,23 @@ class BrowserProxyTest {
     private lateinit var page: BrowserProxy.Page
     private lateinit var http: OkHttpClient
     private lateinit var client: AgentClient
+    @Volatile private var site: Site? = null
+    /** What the phone dialed itself, past a network's loopback. */
+    private val directs = CopyOnWriteArrayList<String>()
     private val origin = "http://aeachtest.happy-artifact.invalid"
 
     @Before fun setUp() {
         daemon = Daemon()
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         proxy = BrowserProxy(scope)
+        BrowserDirect.dialer = { authority ->
+            directs += authority.text
+            val site = site?.takeIf { authority.host == "public.test" } ?: throw BrowserException(BrowserException.Kind.Upstream, 502)
+            LocalSocket(Socket(InetAddress.getLoopbackAddress(), site.server.localPort))
+        }
         client = AgentClient(Sockets(daemon.server.localPort), "device-token")
         val authority = BrowserPolicy.Authority.of(origin)!!
-        page = proxy.open(BrowserProxy.Scope.Artifact(client, "a1", 3, authority, workspace = null), webView = false)
+        page = proxy.open(BrowserProxy.Scope.Artifact(client, "a1", 3, authority, network = null), webView = false)
         http = OkHttpClient.Builder()
             .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(BrowserProxy.LOOPBACK, proxy.port)))
             .proxyAuthenticator { _, response -> response.request.newBuilder().header("Proxy-Authorization", Credentials.basic(page.username, page.password)).build() }
@@ -145,6 +240,7 @@ class BrowserProxyTest {
     }
 
     @After fun tearDown() {
+        BrowserDirect.dialer = null
         page.close()
         proxy.shutdown()
         scope.cancel()
@@ -157,7 +253,7 @@ class BrowserProxyTest {
 
     @Test fun anIsolatedPageCannotReachAnotherPagesOrigin() {
         // A WebView in a profile of its own, as with MULTI_PROFILE: its credential, its workspace.
-        val other = proxy.open(BrowserProxy.Scope.Workspace(client) { "wsother" }, webView = true, isolated = true)
+        val other = proxy.open(BrowserProxy.Scope.Web(client) { BrowserNetwork.workspace("wsother") }, webView = true, isolated = true)
         through(other).newCall(Request.Builder().url("$origin/index.html").build()).execute().use {
             // Sent to its own workspace as any web address, which knows no such host.
             assertEquals("browser_proxy_upstream_refused", it.header("X-Happy-Proxy-Error"))
@@ -198,6 +294,40 @@ class BrowserProxyTest {
         }
         response("/api/echo") { assertEquals(200, it.code) }
         assertEquals(1, daemon.connections.get())
+    }
+
+    @Test fun closingThePageAfterAnAnswerDoesNotCloseTheReturnedUpstreamLease() = runTest {
+        var upstreamClosed = false
+        val remote = object : TransportSocket {
+            override suspend fun read(maximumBytes: Int): ByteArray = error("the whole answer is already read")
+            override suspend fun write(bytes: ByteArray) = error("the request was already sent")
+            override fun close() { upstreamClosed = true }
+        }
+        val lastWrite = CompletableDeferred<Unit>()
+        val local = object : TransportSocket {
+            override suspend fun read(maximumBytes: Int): ByteArray {
+                lastWrite.await()
+                return byteArrayOf() // The page goes away during its final write.
+            }
+            override suspend fun write(bytes: ByteArray) {
+                lastWrite.complete(Unit)
+                awaitCancellation()
+            }
+            override fun close() {}
+        }
+        val pool = BrowserConnectionPool({ remote to "token" })
+        try {
+            val lease = pool.take()
+            val head = HttpHead.parse("HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\n\r\n".toByteArray())!!.first
+            val framing = BrowserResponseBody(head, "GET")
+            val delivered = proxy.relay(remote, local, framing, "{}".toByteArray()) { reusable -> pool.release(lease, reusable) }
+            assertFalse(delivered)
+            assertFalse("the page must not close a socket already returned to the pool", upstreamClosed)
+            assertSame(lease, pool.take())
+        } finally {
+            pool.stop()
+        }
+        assertTrue(upstreamClosed)
     }
 
     @Test fun closeDelimitedAndTruncatedAnswersAreNeverPooled() {
@@ -243,6 +373,170 @@ class BrowserProxyTest {
         val deadline = System.currentTimeMillis() + 5000
         while (daemon.ended.get() == 0 && System.currentTimeMillis() < deadline) Thread.sleep(10)
         assertEquals(1, daemon.ended.get())
+    }
+
+    /** WebView reports only ERR_TUNNEL_CONNECTION_FAILED for a refused CONNECT: the page keeps why, per host (iOS 34aa464e1). */
+    @Test fun aRefusedTunnelIsKeptForItsHost() {
+        val other = proxy.open(BrowserProxy.Scope.Web(client) { BrowserNetwork.workspace("wsother") }, webView = true, isolated = true)
+        assertEquals(null, other.refusals.last("https://secure.example/"))
+        runCatching { through(other).newCall(Request.Builder().url("https://secure.example/").build()).execute().close() }
+        assertEquals(BrowserProxyRefusal(404, "browser_proxy_upstream_refused"), other.refusals.last("https://secure.example/"))
+        assertEquals(null, other.refusals.last("https://elsewhere.example/"))
+        assertEquals(null, page.refusals.last("https://secure.example/"))
+        other.refusals.clear()
+        assertEquals(null, other.refusals.last("https://secure.example/"))
+        other.close()
+    }
+
+    /** A live artifact's page (happy-agent API.md, "Live URLs"): every request through the artifact's own proxy, its /api the site's. */
+    @Test fun aLivePageGoesThroughItsArtifactsProxyWithNoApiBridge() {
+        val live = proxy.open(BrowserProxy.Scope.Live(client, "live1", BrowserPolicy.Authority.of("http://localhost:4191/")!!), webView = false)
+        try {
+            val site = through(live)
+            site.newCall(Request.Builder().url("http://localhost:4191/").build()).execute().use { assertEquals("site:/", it.body.string()) }
+            site.newCall(Request.Builder().url("http://localhost:4191/api/v1/kv/entry?key=a").put("{}".toRequestBody()).build()).execute().use {
+                assertEquals("site:/api/v1/kv/entry?key=a", it.body.string())
+            }
+            // Another host the page loads is the artifact proxy's to allow, not another network's.
+            site.newCall(Request.Builder().url("http://cdn.example.com/lib.js").build()).execute().use { assertEquals("site:/lib.js", it.body.string()) }
+            // HTTPS is a tunnel of its own through the same route, its TLS end to end.
+            runCatching { site.newCall(Request.Builder().url("https://secure.example/").build()).execute().close() }
+            // The page's GET and PUT to its own host share one tunnel; the CDN and the TLS host each have one.
+            val outer = daemon.heads.filter { it.startsWith("CONNECT /v0/") }
+            assertEquals(3, outer.size)
+            assertTrue(outer.all { it.startsWith("CONNECT /v0/artifacts/live1/proxy HTTP/1.1\r\n") && it.contains("Authorization: Bearer device-token") })
+            assertTrue(daemon.heads.any { it.startsWith("CONNECT secure.example:443 ") })
+            assertTrue(daemon.heads.any { it.startsWith("PUT /api/v1/kv/entry?key=a HTTP/1.1\r\n") })
+            // No daemon route but the tunnels, and no credential to the site.
+            assertFalse(daemon.heads.any { it.contains("/v0/artifacts/live1/api") || it.contains("/v0/workspaces/") || it.contains("/versions/") })
+            assertTrue(daemon.heads.filter { !it.startsWith("CONNECT /v0/") }.none { it.contains("device-token") })
+        } finally {
+            live.close()
+        }
+    }
+
+    /** On Happy Cloud every tunnel is a session the person has eight of at once: plain http to one host keeps one. */
+    @Test fun plainHttpToOneHostKeepsOneTunnel() {
+        val web = proxy.open(BrowserProxy.Scope.Web(client) { BrowserNetwork.network("host") }, webView = true, isolated = true)
+        try {
+            val site = through(web)
+            repeat(20) { index ->
+                site.newCall(Request.Builder().url("http://localhost:4191/module$index.js").build()).execute().use { assertEquals("site:/module$index.js", it.body.string()) }
+            }
+            site.newCall(Request.Builder().url("http://localhost:4191/api").post("{}".toRequestBody()).build()).execute().use { assertEquals("site:/api", it.body.string()) }
+            val outer = daemon.heads.filter { it.startsWith("CONNECT /v0/") }
+            assertEquals(1, outer.size)
+            assertTrue(outer.single().startsWith("CONNECT /v0/networks/host/proxy HTTP/1.1\r\n"))
+            assertEquals(1, daemon.heads.count { it.startsWith("CONNECT localhost:4191 ") })
+            assertTrue(daemon.heads.filter { !it.startsWith("CONNECT") && it.contains("Host: localhost:4191") }.all { it.contains("Connection: keep-alive") })
+        } finally {
+            web.close()
+        }
+    }
+
+    /** A target that let an idle keep-alive go: the request goes again on a fresh tunnel, and the page never sees it. */
+    @Test fun aKeptTunnelTheTargetClosedIsReplaced() {
+        val web = proxy.open(BrowserProxy.Scope.Web(client) { BrowserNetwork.network("host") }, webView = true, isolated = true)
+        try {
+            val site = through(web)
+            repeat(3) { index ->
+                site.newCall(Request.Builder().url("http://localhost:4192/page$index").build()).execute().use { assertEquals("once:/page$index", it.body.string()) }
+            }
+            assertEquals(3, daemon.heads.count { it.startsWith("CONNECT localhost:4192 ") })
+        } finally {
+            web.close()
+        }
+    }
+
+    @Test fun aLivePageWhoseComputerIsGoneSaysSo() {
+        val live = proxy.open(BrowserProxy.Scope.Live(client, "gone1", BrowserPolicy.Authority.of("http://localhost:4191/")!!), webView = false)
+        try {
+            // Plain http: the proxy's own answer, as WebView's main frame sees it.
+            through(live).newCall(Request.Builder().url("http://localhost:4191/").build()).execute().use {
+                assertEquals(503, it.code)
+                assertEquals("browser_proxy_live_unavailable", it.header("X-Happy-Proxy-Error"))
+            }
+            // A tunnel: the refusal is kept for its host.
+            runCatching { through(live).newCall(Request.Builder().url("https://localhost:4191/").build()).execute().close() }
+            assertEquals(BrowserProblem.LiveUnavailable, live.refusals.last("https://localhost:4191/")?.problem)
+            assertTrue(daemon.heads.none { it.contains("/v0/workspaces/") })
+        } finally {
+            live.close()
+        }
+    }
+
+    /** A tunnel that opened and ended without an answer is the server not responding, not the computer out of reach. */
+    @Test fun aTunnelThatEndsWithoutAnAnswerIsTheServerNotResponding() {
+        val web = proxy.open(BrowserProxy.Scope.Web(client) { BrowserNetwork.network("host") }, webView = true, isolated = true)
+        try {
+            for (request in listOf(Request.Builder().url("http://localhost:4193/"), Request.Builder().url("http://localhost:4193/").header("Connection", "close"))) {
+                through(web).newCall(request.build()).execute().use {
+                    assertEquals(502, it.code)
+                    val error = it.header("X-Happy-Proxy-Error")
+                    assertEquals("browser_proxy_upstream_response_invalid", error)
+                    assertEquals(BrowserProblem.ServerNotResponding, BrowserProblem.response(it.code, error, hasBody = true, link = null))
+                }
+            }
+        } finally {
+            web.close()
+        }
+    }
+
+    /** Happy Cloud's network says `destinations: "loopback"`: its dev servers through the tunnel, the rest of the page from the phone. */
+    @Test fun aNetworkThatCarriesOnlyItsLoopbackLeavesTheRestToThePhone() {
+        val site = Site().also { this.site = it }
+        val web = proxy.open(BrowserProxy.Scope.Web(client) { BrowserNetwork.network("host", BrowserDestinations.Loopback) }, webView = true, isolated = true)
+        try {
+            val browser = through(web)
+            browser.newCall(Request.Builder().url("http://localhost:4191/").build()).execute().use { assertEquals("site:/", it.body.string()) }
+            repeat(3) { index ->
+                browser.newCall(Request.Builder().url("${site.url}/lib$index.js").build()).execute().use { assertEquals("phone:/lib$index.js", it.body.string()) }
+            }
+            // A tunnel (HTTPS, a WebSocket) is the phone's too.
+            Socket(BrowserProxy.LOOPBACK, proxy.port).use { socket ->
+                val authority = site.url.removePrefix("http://")
+                socket.getOutputStream().write("CONNECT $authority HTTP/1.1\r\nHost: $authority\r\nProxy-Authorization: ${web.authorization}\r\n\r\nGET /tunnelled HTTP/1.1\r\nHost: $authority\r\n\r\n".toByteArray())
+                socket.soTimeout = 5000
+                val answer = StringBuilder()
+                while (!answer.endsWith("phone:/tunnelled")) {
+                    val byte = socket.getInputStream().read()
+                    if (byte < 0) break
+                    answer.append(byte.toChar())
+                }
+                assertTrue(answer.toString(), answer.startsWith("HTTP/1.1 200 Connection Established") && answer.endsWith("phone:/tunnelled"))
+            }
+            assertEquals(1, daemon.heads.count { it.startsWith("CONNECT localhost:4191 ") })
+            assertTrue(daemon.heads.none { "public.test" in it })
+            assertTrue(directs.all { it == site.url.removePrefix("http://") })
+            // One kept connection for the three plain requests, one for the tunnel.
+            assertEquals(2, site.connections.get())
+        } finally {
+            web.close()
+            site.close()
+        }
+    }
+
+    /** A network whose lookup didn't say: its refusal of a destination past the loopback teaches it, and a refused loopback port stays refused. */
+    @Test fun aDestinationTheNetworkRefusesIsDialedFromThePhone() {
+        val site = Site().also { this.site = it }
+        val web = proxy.open(BrowserProxy.Scope.Web(client) { BrowserNetwork.network("host") }, webView = true, isolated = true)
+        try {
+            val browser = through(web)
+            browser.newCall(Request.Builder().url("http://localhost:3128/").build()).execute().use {
+                assertEquals(403, it.code)
+                assertEquals("browser_proxy_upstream_refused", it.header("X-Happy-Proxy-Error"))
+            }
+            browser.newCall(Request.Builder().url("${site.url}/first").header("Connection", "close").build()).execute().use { assertEquals("phone:/first", it.body.string()) }
+            browser.newCall(Request.Builder().url("${site.url}/second").build()).execute().use { assertEquals("phone:/second", it.body.string()) }
+            // Asked once; from then on the phone dials it.
+            assertEquals(1, daemon.heads.count { it.startsWith("CONNECT public.test:") })
+            assertEquals(listOf(site.url.removePrefix("http://")), directs.distinct())
+            assertEquals(1, daemon.heads.count { it.startsWith("CONNECT localhost:3128 ") })
+            browser.newCall(Request.Builder().url("http://localhost:4191/").build()).execute().use { assertEquals("site:/", it.body.string()) }
+        } finally {
+            web.close()
+            site.close()
+        }
     }
 
     private fun response(path: String, check: (okhttp3.Response) -> Unit) = get(path).use(check)

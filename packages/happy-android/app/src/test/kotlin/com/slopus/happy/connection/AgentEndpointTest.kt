@@ -11,6 +11,57 @@ import java.util.UUID
 class AgentEndpointTest {
     private val original = AgentConnectionCredentials("original-tailcat", 24781, "device", "token")
 
+    @Test fun warmSelectsTheRouteBeforeAnyRequest() = runBlocking {
+        var warmed = 0
+        val transport = AgentEndpointTransport(AgentEndpoint(original) {}) {
+            object : Transport by Fake() { override suspend fun warm(count: Int) { warmed += count } }
+        }
+        transport.warm(2)
+        assertEquals(2, warmed)
+        transport.close()
+    }
+
+    @Test fun bootstrapAdvertisementUpdatesSelectedRouteAndMissingConfigPreservesIt() = runBlocking {
+        val saved = mutableListOf<AgentConnectionCredentials>()
+        val endpoint = AgentEndpoint(original) { saved += it }
+        val made = mutableListOf<Pair<AgentConnectionCredentials, Fake>>()
+        val transport = AgentEndpointTransport(endpoint) { credentials ->
+            Fake().also { made += credentials to it }
+        }
+        transport.warm(2)
+        made.last().second.bootstrap = """{"config":{"api":{"publicUrl":"https://agent.example"}}}"""
+        transport.request("GET", "/v0/bootstrap/desktop", "token")
+        assertEquals("https://agent.example", saved.single().publicUrl)
+        assertTrue(made.first().second.closed)
+        transport.request("GET", "/v0/bootstrap/desktop", "token")
+        assertEquals("https://agent.example", made.last().first.publicUrl)
+        assertEquals("missing config does not remove the selected URL", 1, saved.size)
+        made.last().second.bootstrap = """{"config":{"api":{"publicUrl":null}}}"""
+        transport.request("GET", "/v0/bootstrap/desktop", "token")
+        assertNull(saved.last().publicUrl)
+        assertEquals(2, saved.size)
+        transport.close()
+    }
+
+    @Test fun diagnosticsNeverConnectAnIdleOrInvalidatedEndpoint() = runBlocking {
+        val endpoint = AgentEndpoint(original) { }
+        var made = 0
+        val transport = AgentEndpointTransport(endpoint) {
+            made++
+            object : Transport by Fake() {
+                override suspend fun diagnostics() = TransportDiagnostics(TransportDiagnostics.Kind.Tailcat, 1)
+            }
+        }
+        assertNull(transport.diagnostics())
+        assertEquals(0, made)
+        transport.request("GET", "/v0/health", "token")
+        assertEquals(1, transport.diagnostics()!!.openFlows)
+        endpoint.retire()
+        assertNull(transport.diagnostics())
+        assertEquals(1, made)
+        transport.close()
+    }
+
     @Test fun advertisementsPreserveAbsentVersusNullAndIgnoreConnectorProjection() {
         for (text in listOf("""{"config":{}}""", """{"config":{"api":{"localPort":1}}}""", """{"config":{"mobileConnector":{"publicUrl":"https://wrong.example"}}}""")) {
             assertEquals(AgentEndpointAdvertisement.Unchanged, AgentEndpointAdvertisement.decode(text.toByteArray()))
@@ -115,13 +166,18 @@ class AgentEndpointTest {
 
     private class Fake : Transport {
         var config = """{"config":{}}"""
+        var bootstrap = "{}"
         var closed = false
         var failing = false
         var gate: CompletableDeferred<TransportResponse>? = null
-        override suspend fun request(method: String, path: String, credential: String, body: ByteArray?, headers: Map<String, String>): TransportResponse {
+        override suspend fun request(method: String, path: String, credential: String, body: ByteArray?, headers: Map<String, String>, category: RequestCategory): TransportResponse {
             if (failing) throw AgentConnectionException(AgentConnectionException.Reason.Unavailable)
             if (path == "/v0/config") gate?.let { return it.await() }
-            return TransportResponse(200, body = (if (path == "/v0/config") config else "{}").toByteArray())
+            return TransportResponse(200, body = (when (path) {
+                "/v0/config" -> config
+                "/v0/bootstrap/desktop" -> bootstrap
+                else -> "{}"
+            }).toByteArray())
         }
         override suspend fun close() { closed = true }
     }

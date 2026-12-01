@@ -25,6 +25,20 @@ final class ScanRouteTests: XCTestCase {
         XCTAssertEqual(route("happy:///account?" + keyText, .connect, account: true), .linkDevice(publicKey: key))
     }
 
+    /// A link opened or a code scanned to connect while an agent connection
+    /// is shown: the Happy account used last takes the computer, shown
+    /// first; with none here, a new one is made. Add account still makes
+    /// one, and the migration screen's scan is unchanged.
+    func testWithAnAgentConnectionShownTheAccountUsedLastTakesAComputer() {
+        let code = HappyCode("happy://terminal?" + keyText)
+        XCTAssertEqual(ScanRoute.route(code, intent: .connect, hasAccount: false, lastAccount: "a1"), .connectComputerSwitching(account: "a1", publicKey: key))
+        XCTAssertEqual(ScanRoute.route(code, intent: .connect, hasAccount: false, lastAccount: nil), .newAccountForComputer(publicKey: key))
+        XCTAssertEqual(ScanRoute.route(code, intent: .addAccount, hasAccount: false, lastAccount: "a1"), .newAccountForComputer(publicKey: key))
+        XCTAssertEqual(ScanRoute.route(code, intent: .migrate, hasAccount: false, lastAccount: "a1"), .newAccountForComputer(publicKey: key))
+        // Another device's code still needs the account in use.
+        XCTAssertEqual(ScanRoute.route(HappyCode("happy:///account?" + keyText), intent: .connect, hasAccount: false, lastAccount: "a1"), .problem(.deviceNeedsAccount))
+    }
+
     /// Add account with a computer's code: a new account for that computer,
     /// beside the one in use.
     func testAddingAnAccountMakesOneForTheComputer() {
@@ -50,11 +64,40 @@ final class ScanRouteTests: XCTestCase {
         }
     }
 
+    /// The migration screen's scan: a Happy server code beside a Happy
+    /// account asks first, then links that account; with none here it
+    /// makes one, as Add account does. Other codes go as from Add account.
+    func testMigratingAsksBeforeLinkingAHappyServerCode() throws {
+        XCTAssertEqual(route("happy://terminal?" + keyText, .migrate, account: true), .confirmConnectComputer(publicKey: key))
+        XCTAssertEqual(route("happy://terminal?" + keyText, .migrate, account: false), .newAccountForComputer(publicKey: key))
+        XCTAssertEqual(route("happy:///account?" + keyText, .migrate, account: true), .linkDevice(publicKey: key))
+    }
+
+    /// A direct code from the migration screen pairs at once, nothing asked.
+    func testMigratingPairsADirectCodeWithoutAsking() throws {
+        for account in [true, false] {
+            guard case .connectAgent = route(try direct(), .migrate, account: account) else { return XCTFail("\(account)") }
+        }
+    }
+
     func testAnAgentPairingCodePairsFromAnywhere() throws {
         let text = try direct()
         for intent in [ScanIntent.connect, .addAccount] {
             for account in [true, false] {
                 guard case .connectAgent = route(text, intent, account: account) else { return XCTFail("\(intent) \(account)") }
+            }
+        }
+    }
+
+    /// Happy Desktop's server code signs in from any scan; a broken one
+    /// says so.
+    func testAServerCodeSignsInFromAnywhere() throws {
+        let text = "happy://k3x9q2m7p0a4b8c1d5e6f7g2/server?url=https%3A%2F%2Fhappy.acme.example%2F"
+        let link = try XCTUnwrap(ServerLink(text))
+        for intent in [ScanIntent.connect, .addAccount] {
+            for account in [true, false] {
+                XCTAssertEqual(route(text, intent, account: account), .signInToServer(link))
+                XCTAssertEqual(route("happy://k3x9q2m7p0a4b8c1d5e6f7g2/server?url=http%3A%2F%2Fhappy.acme.example%2F", intent, account: account), .problem(.invalidServer))
             }
         }
     }

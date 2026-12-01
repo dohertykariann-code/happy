@@ -9,6 +9,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.slopus.happy.R
+import com.slopus.happy.call.CallAllowance
+import com.slopus.happy.ui.connection.AgentVoiceSummary
+import com.slopus.happy.ui.connection.DataStorageTags
+import com.slopus.happy.ui.connection.agentVoiceEntry
+import com.slopus.happy.ui.connection.happyCloudSection
+import com.slopus.happy.ui.connection.privacySection
 import com.slopus.happy.model.Profile
 import com.slopus.happy.ui.components.Avatar
 import com.slopus.happy.ui.components.Icon
@@ -29,12 +35,12 @@ object SettingsTags {
     const val BACKUP = "settings.row.backup"
     const val APPEARANCE = "settings.row.appearance"
     const val LANGUAGE = "settings.row.language"
-    const val VOICE = "settings.row.voice"
     const val AGENTS = "settings.row.agents"
     const val SCAN_TERMINAL = "settings.row.scanTerminal"
     const val ENTER_TERMINAL = "settings.row.enterTerminal"
     const val VERSION = "settings.version"
     const val SUPPORT = "settings.support"
+    const val MANAGE_SUBSCRIPTIONS = "settings.manageSubscriptions"
     const val WHATS_NEW = "settings.row.whatsNew"
     const val GITHUB = "settings.row.github"
     const val REPORT_ISSUE = "settings.row.reportIssue"
@@ -57,6 +63,7 @@ object SettingsSpec {
     const val ISSUES_URL = "https://github.com/slopus/happy/issues"
     const val PRIVACY_URL = "https://happy.engineering/privacy/"
     const val TERMS_URL = "https://happy.engineering/terms/"
+    const val SUBSCRIPTIONS_URL = "https://play.google.com/store/account/subscriptions"
 }
 
 /** A settings row icon: a 29 Ionicon in [color]. */
@@ -98,6 +105,9 @@ class HappySettingsActions(
     val onLanguage: () -> Unit = {},
     val onVoice: () -> Unit = {},
     val onAgents: () -> Unit = {},
+    val onDataStorage: () -> Unit = {},
+    /** Privacy: this phone's Analytics switch. */
+    val onPrivacy: () -> Unit = {},
     val onScanTerminal: () -> Unit = {},
     val onEnterTerminal: () -> Unit = {},
     /** Signs this account out, once confirmed. */
@@ -107,10 +117,11 @@ class HappySettingsActions(
 /**
  * A Happy account's cards between the accounts card and Support us
  * (iOS's `rowsFor`): Account and Backup & Restore; Appearance, Language,
- * Voice Assistant and Agents; the terminal's Scan QR code and Enter URL.
+ * Voice (an agent connection's row: this phone's [voice] time) and Agents;
+ * the terminal's Scan QR code and Enter URL.
  */
 @Composable
-fun happySettingsSections(actions: HappySettingsActions, connectingTerminal: Boolean): List<SettingsSection> = listOf(
+fun happySettingsSections(actions: HappySettingsActions, connectingTerminal: Boolean, voice: AgentVoiceSummary): List<SettingsSection> = listOf(
     SettingsSection(
         listOf(
             SettingsEntry(
@@ -141,17 +152,18 @@ fun happySettingsSections(actions: HappySettingsActions, connectingTerminal: Boo
                 icon = { SettingsTile(Ionicon.LanguageOutline, SettingsTiles.green) },
                 onClick = actions.onLanguage,
             ),
-            SettingsEntry(
-                id = SettingsTags.VOICE,
-                title = stringResource(R.string.settings_voice_assistant),
-                icon = { SettingsTile(Ionicon.MicOutline, SettingsTiles.orange) },
-                onClick = actions.onVoice,
-            ),
+            agentVoiceEntry(voice, actions.onVoice),
             SettingsEntry(
                 id = SettingsTags.AGENTS,
                 title = stringResource(R.string.settings_agents),
                 icon = { SettingsTile(Ionicon.OptionsOutline, SettingsTiles.teal) },
                 onClick = actions.onAgents,
+            ),
+            SettingsEntry(
+                id = DataStorageTags.ROW,
+                title = stringResource(R.string.data_storage_title),
+                icon = { SettingsTile(Ionicon.ServerOutline, SettingsTiles.green) },
+                onClick = actions.onDataStorage,
             ),
         ),
     ),
@@ -178,18 +190,19 @@ fun happySettingsSections(actions: HappySettingsActions, connectingTerminal: Boo
 
 /**
  * A Happy account's Settings, as iOS's SettingsViewController lays out a
- * Happy account's page: its picture, name and "@username" (or "Happy
- * account") at the top ([SettingsHeader]); every account on the phone with
+ * Happy account's page: its picture, name and "Happy CLI · @username"
+ * (an account with no name goes by "Happy CLI", iOS 64edb6a34) at the top
+ * ([SettingsHeader]); every account on the phone with
  * Add Agent ([AccountsCard]); Account and Backup & Restore; Appearance,
- * Language, Voice Assistant and Agents; the terminal's Scan QR code and
- * Enter URL; Support us; About; and Logout. Rows carry iOS's coloured
+ * Language, Voice and Agents; the terminal's Scan QR code and
+ * Enter URL; Support us; Privacy; About; and Logout. Rows carry iOS's coloured
  * tiles ([SettingsTile]). happy-app's Connected Accounts (Claude Code,
  * GitHub) are gone from here, as from iOS.
  *
  * Search is the bar's (iOS's integrated search button): the bar becomes a
  * field and the page what it finds ([SettingsSearchResults]): the accounts
  * by name, this page's rows and [pages], the rows of Account, Backup &
- * Restore, Voice and Language, which open their page at the row.
+ * Restore and Language, which open their page at the row.
  *
  * The Version detail is "versionName (versionCode)": happy-app shows
  * "version / runtime N", its OTA runtime, and a native build has none; the
@@ -205,13 +218,22 @@ fun SettingsScreen(
     aboutActions: AboutActions = AboutActions(),
     connectingTerminal: Boolean = false,
     pages: List<SettingsEntry> = emptyList(),
+    /** This phone's voice time, for the Voice row ([com.slopus.happy.ui.connection.rememberAgentVoiceSummary]). */
+    voice: AgentVoiceSummary = AgentVoiceSummary(CallAllowance.FREE_MILLIS),
     /** Where the page is scrolled; shared with the other kind's page, so a switch keeps it ([AccountSettings]). */
     scroll: ScrollState = rememberScrollState(),
+    /** Settings' Happy Cloud switch ([rememberHappyCloudSwitch]); null, no card. */
+    happyCloud: Boolean? = null,
+    onHappyCloud: (Boolean) -> Unit = {},
 ) {
     val search = rememberSettingsSearch()
-    val sections = happySettingsSections(actions, connectingTerminal) +
-        SettingsSection(listOf(supportEntry(about, aboutActions))) +
-        aboutSection(about, aboutActions)
+    val sections = (
+        happySettingsSections(actions, connectingTerminal, voice) +
+            supportSection(about, aboutActions) +
+            happyCloudSection(happyCloud, onHappyCloud) +
+            privacySection(actions.onPrivacy) +
+            aboutSection(about, aboutActions)
+        ).filter { it.rows.isNotEmpty() }
     Screen(
         header = {
             if (search.searching) {

@@ -6,7 +6,18 @@ import java.net.URI
 
 /** Why the browser's proxy refused or failed a request (iOS's `BrowserError`). */
 class BrowserException(val kind: Kind, val status: Int = 0) : Exception(kind.name) {
-    enum class Kind { Forbidden, Malformed, TooLarge, Unavailable, Timeout, Upstream }
+    enum class Kind {
+        Forbidden, Malformed, TooLarge, Unavailable, Timeout, Upstream,
+
+        /** A live artifact's own proxy refused to open ([BrowserNetwork.unavailable]): the artifact is gone or not live, or its network isn't served. */
+        LiveUnavailable,
+
+        /** The agent's compute is gone (detached, offline or draining): a tunnel refused with one of [BrowserCompute.gone]'s codes. */
+        ComputeGone,
+
+        /** A network that carries only its loopback refused a destination past it (`403 destination_not_allowed`): the phone dials it ([BrowserDestinations]). */
+        OutsideNetwork,
+    }
 }
 
 /**
@@ -22,6 +33,13 @@ object BrowserPolicy {
         val uri = runCatching { URI(url) }.getOrNull() ?: return Route.System
         return if (uri.scheme?.lowercase() in WEB_SCHEMES && !hostPort(uri)?.first.isNullOrEmpty()) Route.Web else Route.System
     }
+
+    /**
+     * Addresses WebView resolves inside the page, with nothing to fetch
+     * (iOS's `isInPage`): a blank or srcdoc frame, data and blob URLs,
+     * `javascript:` links.
+     */
+    fun isInPage(url: String): Boolean = url.substringBefore(':', "").lowercase() in IN_PAGE_SCHEMES
 
     /**
      * The host and port (-1: none) of [uri]. java.net.URI leaves a host such
@@ -136,8 +154,10 @@ object BrowserPolicy {
      * An artifact page's request target as the daemon's route: `/api/…` to
      * the artifact's own API, anything else to the opened version's files.
      * Paths are checked before anything could normalize traversal away.
+     * A vault's artifact ([vault], its file route) has no API: every
+     * path is one of its version's files.
      */
-    fun artifactPath(target: String, artifactId: String, version: Int): String {
+    fun artifactPath(target: String, artifactId: String, version: Int, vault: String? = null): String {
         if (!validId(artifactId) || version <= 0 || !target.startsWith("/") || target.startsWith("//") ||
             target.any { it.code < 33 || it.code == 127 } || '#' in target
         ) throw BrowserException(BrowserException.Kind.Forbidden)
@@ -148,11 +168,19 @@ object BrowserPolicy {
                 decoded.any { it.code < 32 || it.code == 127 }
             ) throw BrowserException(BrowserException.Kind.Forbidden)
         }
+        if (vault != null) {
+            if (path == "/") throw BrowserException(BrowserException.Kind.Forbidden)
+            return "$vault/versions/$version/artifact$target"
+        }
         val prefix = "/v0/artifacts/$artifactId"
         if (path.startsWith("/api/")) return prefix + target
         if (path == "/api" || path == "/") throw BrowserException(BrowserException.Kind.Forbidden)
         return "$prefix/versions/$version/files$target"
     }
+
+    /** A `networkId` (happy-agent API.md): 1 to 128 lowercase letters and digits, plus `-` and `_` after the first. Opaque: never parsed. */
+    fun validNetworkId(value: String): Boolean =
+        value.length in 1..128 && value[0].let { it in 'a'..'z' || it in '0'..'9' } && value.all { it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '_' }
 
     /** API.md's identifiers: a lowercase letter, then lowercase letters and digits. */
     fun validId(value: String): Boolean = value.firstOrNull()?.let { it in 'a'..'z' } == true && value.all { it in 'a'..'z' || it in '0'..'9' }
@@ -169,6 +197,7 @@ object BrowserPolicy {
     internal fun percentDecode(text: String): String? = com.slopus.happy.artifacts.ArtifactMarkdown.percentDecode(text)
 
     private val WEB_SCHEMES = setOf("http", "https", "ws", "wss")
+    private val IN_PAGE_SCHEMES = setOf("about", "data", "blob", "javascript")
 }
 
 /** A bounded HTTP head, keeping duplicate fields (notably Set-Cookie) in order. */
@@ -189,12 +218,12 @@ data class HttpHead(val line: String, val fields: List<Pair<String, String>>) {
      * the connection closed after one answer unless it upgrades or is
      * [keepAlive] (a pooled API request).
      */
-    fun artifactRequest(artifactId: String, version: Int, credential: String, keepAlive: Boolean = false, authority: String = "server.tailcat"): HttpHead {
+    fun artifactRequest(artifactId: String, version: Int, credential: String, keepAlive: Boolean = false, authority: String = "server.tailcat", vault: String? = null): HttpHead {
         val parts = line.split(' ')
         if (parts.size != 3 || parts[2] != "HTTP/1.1" || parts[0] == "CONNECT" || !parts[0].all { it in 'A'..'Z' } ||
             '\r' in credential || '\n' in credential
         ) throw BrowserException(BrowserException.Kind.Malformed)
-        val target = BrowserPolicy.artifactPath(parts[1], artifactId, version)
+        val target = BrowserPolicy.artifactPath(parts[1], artifactId, version, vault)
         val kept = without("host", "authorization", "proxy-authorization", "proxy-connection", "connection", "x-happy-proxy-route", "expect", "keep-alive")
         return HttpHead(
             "${parts[0]} $target HTTP/1.1",

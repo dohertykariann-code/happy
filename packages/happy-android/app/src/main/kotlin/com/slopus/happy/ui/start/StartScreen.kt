@@ -1,5 +1,7 @@
 package com.slopus.happy.ui.start
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.displayCutout
@@ -30,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,19 +51,28 @@ import com.slopus.happy.ui.components.HappyMenuItem
 import com.slopus.happy.ui.components.Icon
 import com.slopus.happy.ui.components.Ionicon
 import com.slopus.happy.ui.components.RoundButton
+import com.slopus.happy.ui.connection.CloudSlides
+import com.slopus.happy.ui.connection.CloudSpec
+import com.slopus.happy.ui.onboarding.GetHelpAlert
 import com.slopus.happy.ui.theme.HappyTheme
-import com.slopus.happy.ui.theme.happyTextStyle
 
 object StartTags {
     const val BACKGROUND = "start.background"
     const val CONTENT = "start.content"
     const val LOGO = "start.logo"
     const val CONNECT = "start.connect"
-    const val MORE = "start.more"
+    const val HELP = "start.help"
+    /** Connect's ✕, at the top left. */
+    const val CLOSE = "start.close"
+    const val TOGGLE = "start.toggle"
+    const val TOGGLE_CLOUD = "start.toggle.cloud"
+    const val TOGGLE_COMPUTER = "start.toggle.computer"
+    /** The self-hosted flow's ⋮ drop-down ([StartMenu]) and its rows, on the next screen. */
     const val MENU = "start.menu"
     const val ENTER_LINK = "start.enterLink"
     const val RESTORE = "start.restore"
     const val SERVER = "start.server"
+    const val GET_HELP = "start.getHelp"
 }
 
 /**
@@ -80,12 +93,20 @@ object StartSpec {
     )
     val darkText = Color(0xFFFFFFFF)
     val lightText = Color(0xFF14112E)
+    /** A slide's line: the text at 87%, still AA (4.6:1 at least) on every colour of the gradient. */
+    const val SECONDARY_ALPHA = 0.87f
+    /** The dots of the slides not showing. */
+    val darkDot = Color(0x4DFFFFFF)
+    val lightDot = Color(0x4014112E)
 
-    /** logotype_*.png is 1200 × 319. */
-    val logoWidth = 220.dp
+    /** logotype_*.png is 1200 × 319; small, on the top row. */
+    val logoWidth = 88.dp
     const val LOGO_ASPECT = 1200f / 319f
-    val connectMinWidth = 200.dp
+    /** The onboarding pills' least width, iOS's. */
+    val connectMinWidth = 280.dp
     val bottomPadding = 48.dp
+    /** Kept under the Cloud welcome's lower pills, above the bottom inset (iOS StartLayout's second action). */
+    val cloudBottomPadding = 24.dp
     val controlsPadding = 4.dp
     val control = 48.dp
     val controlIcon = 24.dp
@@ -94,32 +115,46 @@ object StartSpec {
 }
 
 /**
- * The first screen, shown only while there is no Happy account and no
- * agent connection (once added, the account menu's Add takes over). No header (Steve's exception, AGENTS.md): the Grain
- * Gradient fills the window behind the system bars; everything else keeps
- * out of the bars and the cutout. It ignores the keyboard.
+ * The first screen, shown while there is no Happy account and no agent
+ * connection; also Connect's (the account menu's and Settings',
+ * [com.slopus.happy.ui.connection.ConnectRoute]) with ✕ at the top left
+ * ([onClose]): one screen asks where agents run, however the person comes
+ * to it, as iOS's StartViewController. No header (Steve's exception,
+ * AGENTS.md): the Grain Gradient fills the window behind the system bars;
+ * everything else keeps out of the bars and the cutout. It ignores the
+ * keyboard. No ⋮ (Steve): the other ways in are the self-hosted flow's, in
+ * the ⋮ of [InstallDesktopScreen] and the scanner.
  *
- *   ⋮ (top right)  a drop-down: enter a link, restore a legacy account,
- *                  and the legacy server. A new Happy account is
- *                  only ever made by Start (a terminal code)
- *   logo           centred in the space above Start
- *   Start          centred across, as wide as its label (at least 200),
- *                  48 above the bottom inset: scan a code, routed by kind
+ *   ✕ (top left)   Connect's close, a 48 target 4 in; none on first launch
+ *   ? (top right)  Get help ([GetHelpAlert]), a 48 target 4 in
+ *   logo           88 wide, centred on the ?'s row
+ *   slides         [StartGallery], centred between that row and the toggle:
+ *                  Happy Cloud's ([CloudSlides]) or My computer's
+ *                  ([ComputerSlides]), each keeping the other's words' room
+ *                  so the toggle moves nothing
+ *   toggle         [ConnectToggle], as wide as Start, 16 over it; only
+ *                  while Happy Cloud is offered ([cloudOffered])
+ *   Start          centred across, as wide as its label (at least 280),
+ *                  48 above the bottom inset: Sign in to Happy Cloud or
+ *                  Pair my computer, [onStart] with the way chosen
  *
- * If it all outgrows the window (large text) it scrolls.
+ * A tap on the toggle only chooses; Start moves on. If it all outgrows the
+ * window (large text, a phone on its side) it scrolls, 16 kept above and
+ * below the slides.
  */
 @Composable
 fun StartScreen(
     connecting: Boolean,
-    customServerLabel: String?,
-    onConnect: () -> Unit,
-    onEnterLink: () -> Unit,
-    onRestore: () -> Unit,
-    onServer: () -> Unit,
+    onStart: (StartWay) -> Unit,
     modifier: Modifier = Modifier,
+    cloudOffered: Boolean = false,
+    initialWay: StartWay = StartWay.Cloud,
+    onClose: (() -> Unit)? = null,
 ) {
     val dark = HappyTheme.colors.dark
     val tint = if (dark) StartSpec.darkText else StartSpec.lightText
+    var chosen by rememberSaveable { mutableStateOf(initialWay) }
+    val way = if (cloudOffered) chosen else StartWay.Computer
     Box(modifier = modifier.fillMaxSize()) {
         GrainGradient(
             palette = if (dark) StartSpec.darkPalette else StartSpec.lightPalette,
@@ -133,47 +168,74 @@ fun StartScreen(
                 .testTag(StartTags.CONTENT),
         ) {
             val viewport = maxHeight
+            val art = StartGallerySpec.artFor(maxWidth, maxHeight)
+            val compact = maxHeight < StartGallerySpec.compactHeight
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .heightIn(min = viewport)
-                    .padding(bottom = StartSpec.bottomPadding),
+                    .heightIn(min = viewport),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Spacer(Modifier.weight(1f))
-                Image(
-                    painter = painterResource(if (dark) R.drawable.logotype_light else R.drawable.logotype_dark),
-                    contentDescription = stringResource(R.string.start_logo),
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.width(StartSpec.logoWidth).aspectRatio(StartSpec.LOGO_ASPECT).testTag(StartTags.LOGO),
-                )
-                Spacer(Modifier.weight(1f))
-                RoundButton(
-                    title = stringResource(R.string.start_button),
-                    onClick = onConnect,
-                    loading = connecting,
-                    modifier = Modifier
-                        .widthIn(min = StartSpec.connectMinWidth)
-                        .width(IntrinsicSize.Max)
-                        .testTag(StartTags.CONNECT),
-                )
-            }
-            Row(modifier = Modifier.fillMaxWidth().padding(StartSpec.controlsPadding)) {
-                Spacer(Modifier.weight(1f))
-                Box {
-                    var open by remember { mutableStateOf(false) }
-                    StartControl(Ionicon.EllipsisVertical, stringResource(R.string.start_more), tint, { open = true }, Modifier.testTag(StartTags.MORE))
-                    StartMenu(
-                        open = open,
-                        enabled = !connecting,
-                        customServerLabel = customServerLabel,
-                        onDismiss = { open = false },
-                        onEnterLink = onEnterLink,
-                        onRestore = onRestore,
-                        onServer = onServer,
+                Box(
+                    Modifier.fillMaxWidth().padding(top = StartSpec.controlsPadding).height(StartSpec.control),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        painter = painterResource(if (dark) R.drawable.logotype_light else R.drawable.logotype_dark),
+                        contentDescription = stringResource(R.string.start_logo),
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.width(StartSpec.logoWidth).aspectRatio(StartSpec.LOGO_ASPECT).testTag(StartTags.LOGO),
                     )
                 }
+                Spacer(Modifier.height(StartGallerySpec.margin))
+                Spacer(Modifier.weight(1f))
+                // Each way's slides, crossfading; each keeps the other's words' room, so nothing under them moves.
+                Crossfade(way, animationSpec = tween(StartGallerySpec.CROSSFADE_MILLIS * 2), label = "slides") { shown ->
+                    StartGallery(
+                        textColor = tint,
+                        secondaryColor = tint.copy(alpha = StartSpec.SECONDARY_ALPHA),
+                        dotColor = if (dark) StartSpec.darkDot else StartSpec.lightDot,
+                        art = art,
+                        compact = compact,
+                        slides = if (shown == StartWay.Cloud) CloudSlides else ComputerSlides,
+                        room = when {
+                            !cloudOffered -> emptyList()
+                            shown == StartWay.Cloud -> ComputerSlides
+                            else -> CloudSlides
+                        },
+                        advanceMillis = if (shown == StartWay.Cloud) CloudSpec.ADVANCE_MILLIS else StartGallerySpec.ADVANCE_MILLIS,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Spacer(Modifier.height(StartGallerySpec.margin))
+                Column(Modifier.widthIn(min = StartSpec.connectMinWidth).width(IntrinsicSize.Max).padding(bottom = StartSpec.bottomPadding)) {
+                    if (cloudOffered) {
+                        ConnectToggle(
+                            labels = listOf(stringResource(R.string.cloud_title), stringResource(R.string.start_toggle_computer)),
+                            tags = listOf(StartTags.TOGGLE_CLOUD, StartTags.TOGGLE_COMPUTER),
+                            selected = way.ordinal,
+                            onSelect = { chosen = StartWay.entries[it] },
+                            modifier = Modifier.testTag(StartTags.TOGGLE),
+                        )
+                        Spacer(Modifier.height(ConnectToggleSpec.gap))
+                    }
+                    RoundButton(
+                        title = stringResource(if (way == StartWay.Cloud) R.string.start_cloud_action else R.string.start_computer_action),
+                        onClick = { onStart(way) },
+                        loading = connecting,
+                        modifier = Modifier.testTag(StartTags.CONNECT),
+                    )
+                }
+            }
+            Row(modifier = Modifier.fillMaxWidth().padding(StartSpec.controlsPadding)) {
+                if (onClose != null) {
+                    StartControl(Ionicon.Close, stringResource(R.string.start_close), tint, onClose, Modifier.testTag(StartTags.CLOSE))
+                }
+                Spacer(Modifier.weight(1f))
+                var help by remember { mutableStateOf(false) }
+                StartControl(Ionicon.HelpCircleOutline, stringResource(R.string.onboarding_get_help), tint, { help = true }, Modifier.testTag(StartTags.HELP))
+                if (help) GetHelpAlert(onDismiss = { help = false })
             }
         }
     }
@@ -181,7 +243,7 @@ fun StartScreen(
 
 /** A 48 round touch target with a 24 glyph in the palette's text colour, straight on the gradient. */
 @Composable
-private fun StartControl(icon: Ionicon, description: String, tint: Color, onClick: () -> Unit, modifier: Modifier = Modifier) {
+internal fun StartControl(icon: Ionicon, description: String, tint: Color, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
             .size(StartSpec.control)
@@ -197,9 +259,14 @@ private fun StartControl(icon: Ionicon, description: String, tint: Color, onClic
     }
 }
 
-/** The ⋮ drop-down: the ways in besides scanning. */
+/**
+ * The self-hosted flow's ⋮ drop-down, the next screen's
+ * ([InstallDesktopScreen]): the ways in besides scanning, then Get help
+ * ([GetHelpAlert]), as the scanner's ⋮. Happy Cloud isn't here: its way in
+ * is the first screen's toggle.
+ */
 @Composable
-private fun StartMenu(
+internal fun StartMenu(
     open: Boolean,
     enabled: Boolean,
     customServerLabel: String?,
@@ -208,6 +275,7 @@ private fun StartMenu(
     onRestore: () -> Unit,
     onServer: () -> Unit,
 ) {
+    var help by remember { mutableStateOf(false) }
     HappyDropdownMenu(
         expanded = open,
         onDismissRequest = onDismiss,
@@ -229,13 +297,16 @@ private fun StartMenu(
         }
         item(stringResource(R.string.start_enter_link), Ionicon.LinkOutline, StartTags.ENTER_LINK, onClick = onEnterLink)
         HappyMenuDivider()
-        item(stringResource(R.string.start_restore_legacy), Ionicon.KeyOutline, StartTags.RESTORE, onClick = onRestore)
+        item(stringResource(R.string.account_kind_restore_cli_account), Ionicon.KeyOutline, StartTags.RESTORE, onClick = onRestore)
         item(
-            stringResource(R.string.start_legacy_server),
+            stringResource(R.string.account_kind_cli_server),
             Ionicon.ServerOutline,
             StartTags.SERVER,
             detail = customServerLabel,
             onClick = onServer,
         )
+        HappyMenuDivider()
+        item(stringResource(R.string.onboarding_get_help), Ionicon.HelpCircleOutline, StartTags.GET_HELP, itemEnabled = true) { help = true }
     }
+    if (help) GetHelpAlert(onDismiss = { help = false })
 }

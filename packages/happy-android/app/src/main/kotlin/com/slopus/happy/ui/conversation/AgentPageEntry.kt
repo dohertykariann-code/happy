@@ -16,7 +16,13 @@ import com.slopus.happy.AppGraph
 import com.slopus.happy.R
 import com.slopus.happy.agent.AgentFamily
 import com.slopus.happy.agent.AgentSession
+import com.slopus.happy.agent.HappyLink
+import com.slopus.happy.agent.HappyReferenceKind
+import com.slopus.happy.agent.HappyShareLinks
+import com.slopus.happy.agent.HappyUrls
+import com.slopus.happy.agent.botEditable
 import com.slopus.happy.agent.string
+import com.slopus.happy.connection.RequestCategory
 import com.slopus.happy.conversation.AgentDetail
 import com.slopus.happy.conversation.Conversation
 import com.slopus.happy.conversation.ConversationApi
@@ -24,7 +30,7 @@ import com.slopus.happy.conversation.ModeCatalog
 import com.slopus.happy.conversation.Problem
 import com.slopus.happy.conversation.Shared
 import com.slopus.happy.conversation.SharedFeed
-import com.slopus.happy.ui.artifacts.BrowserRoute
+import com.slopus.happy.ui.artifacts.openBrowser
 import com.slopus.happy.ui.artifacts.computerName
 import com.slopus.happy.ui.browser.LinkOpener
 import com.slopus.happy.ui.browser.ProvideLinks
@@ -53,7 +59,7 @@ internal class AgentPageModel(private val session: AgentSession, private val age
     data class Read(val detail: AgentDetail? = null, val reading: Boolean = true, val error: Problem? = null)
 
     private val request = session.conversationRequest()
-    private val api = ConversationApi(request)
+    private val api = ConversationApi(bytesRequest = null, request = request, cloud = session.client.cloud)
     private val readState = MutableStateFlow(Read())
     val read: StateFlow<Read> = readState.asStateFlow()
     private val sharedFeed = SharedFeed(api, agentId) { readState.value.detail?.agent?.parentAgentId }
@@ -98,7 +104,7 @@ internal class AgentPageModel(private val session: AgentSession, private val age
     private suspend fun readDetail() {
         val path = "/v0/agents/${ConversationApi.escape(agentId)}/bootstrap"
         readState.value = try {
-            val detail = AgentDetail.parse(ConversationApi.decode(request("GET", path, null))) ?: throw IllegalStateException()
+            val detail = AgentDetail.parse(ConversationApi.decode(request("GET", path, null, RequestCategory.Query))) ?: throw IllegalStateException()
             Read(detail, reading = false)
         } catch (e: CancellationException) {
             throw e
@@ -162,6 +168,9 @@ internal fun AgentPageEntry(graph: AppGraph, nav: NavHostController, route: Conv
     val choice = mode?.let { (warm?.catalog ?: readCatalog)?.model(it.providerId, it.modelId) }
     val workspace = agent?.workspaceId?.let(catalog.workspaces::get)
     val projectId = workspace?.string("projectId") ?: agent?.workspaceId?.takeIf { it in catalog.projects }
+    // The bot this is the conversation of, the person's own one with a personal bot included.
+    val bot = remember(catalog, route.agentId) { catalog.bots.values.firstOrNull { (it["agent"] as? kotlinx.serialization.json.JsonObject)?.string("id") == route.agentId } }
+    val editableBot = bot?.takeIf(::botEditable)?.string("id")
     val state = AgentPageState(
         agentId = route.agentId,
         name = row?.title ?: agent?.title?.takeIf { it.isNotBlank() } ?: warm?.title,
@@ -183,27 +192,48 @@ internal fun AgentPageEntry(graph: AppGraph, nav: NavHostController, route: Conv
         // A worktree of a project; a bot's or task's own folder is the bot or task.
         workspace = workspace?.takeIf { projectId != null && it.string("id") != projectId }?.string("name")?.takeIf { it.isNotBlank() },
         parent = agent?.parentAgentId?.let { id -> AgentPageParent(id, feed.title(id) ?: catalog.agent(id)?.title?.takeIf { it.isNotBlank() }) },
+        // Happy Cloud has no folders: no Changes or Files.
+        workspaceId = (agent?.workspaceId ?: row?.workspaceId)?.takeUnless { session.client.cloud },
+        lineChanges = row?.lineChanges,
+        // The chat beneath picks it, once it knows its mode or the catalog's default, as its header did.
+        chatMode = held?.let { warm?.mode ?: warm?.catalog?.defaults },
+        botSettings = editableBot != null,
     )
-    val actions = remember(nav, model, session, route) {
+    val kept = rememberKeptMedia(graph, session, route.agentId)
+    val connections by graph.agentConnections.accounts.collectAsStateWithLifecycle()
+    val instanceId = connections.firstOrNull { it.id == route.connectionId }?.instanceId?.takeIf(HappyUrls::isInstanceId)
+    val kind = state.kind
+    val actions = remember(nav, model, session, route, kept, held, instanceId, kind, editableBot) {
         AgentPageActions(
             onBack = { nav.popBackStack() },
             onOpenConversation = { id -> if (id == route.agentId) nav.popBackStack() else nav.openConversation(route.connectionId, id) },
             onWant = model::want,
-            loadMedia = { ref -> ConversationApi(session.conversationRequest()).media(route.agentId, ref.toolCallId, ref.index) },
+            onOpenChanges = { workspaceId -> nav.navigate(WorkspaceChangesRoute(route.connectionId, workspaceId)) },
+            onOpenFiles = { workspaceId -> nav.navigate(com.slopus.happy.ui.files.WorkspaceFilesRoute(route.connectionId, workspaceId)) },
+            loadMedia = { ref -> ConversationApi(session.conversationRequest()).media(route.agentId, ref) },
             loadMediaRange = { ref, range ->
                 session.client.send(
                     "GET",
-                    ConversationApi.mediaPath(route.agentId, ref.toolCallId, ref.index),
+                    ConversationApi.mediaPath(route.agentId, ref),
                     headers = mapOf("Range" to "bytes=${range.first}-${range.last}"),
+                    category = RequestCategory.File,
                 )
             },
+            kept = kept,
+            onModeChange = { mode -> held?.setMode(mode) },
+            link = HappyShareLinks.format(HappyLink.Reference(HappyReferenceKind.Agent, route.agentId), instanceId, kind?.shareRole()),
+            onOpenBotSettings = { editableBot?.let { nav.navigate(com.slopus.happy.ui.bots.BotSettingsRoute(route.connectionId, it)) } },
         )
     }
     // A link opens as one in the chat does: through this agent's workspace.
     val context = LocalContext.current
     val computer = computerName(graph, route.connectionId)
-    val links = remember(nav, computer, route.agentId) {
-        LinkOpener.agent(context, computer) { url -> nav.navigate(BrowserRoute(route.connectionId, url, route.agentId)) }
+    // A Happy URL, or a share link carrying one, opens in the app.
+    val happyLinks = com.slopus.happy.ui.connection.LocalHappyLinks.current
+    val links = remember(nav, computer, route.agentId, happyLinks) {
+        LinkOpener.agent(context, computer, app = { url -> happyLinks?.open(url, route.connectionId) == true }) { url ->
+            nav.openBrowser(route.connectionId, url, route.agentId)
+        }
     }
     CompositionLocalProvider(LocalAgentPictures provides session.pictures) {
         ProvideLinks(links) { AgentPageScreen(state, actions) }

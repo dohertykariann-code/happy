@@ -1,4 +1,7 @@
+import Foundation
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 @testable import HappyLayout
 import XCTest
 
@@ -29,6 +32,32 @@ final class SettingsLayoutTests: XCTestCase {
     /// switching between them changes nothing above the cards' rows:
     /// the picture centred under the bar, the name and line under it.
     /// Searching, the picture goes with the name.
+    /// A form's field being typed in (a Gen UI secret's) rises clear of
+    /// the keyboard, and of the bar, by the least move the page allows.
+    func testAFieldBeingTypedInRisesClearOfTheKeyboard() {
+        // A 336 keyboard over a 874 page covers 302 above the home indicator's 34.
+        XCTAssertEqual(SettingsLayout.keyboardInset(keyboardTop: 538, height: 874, safeBottom: 34), 302)
+        XCTAssertEqual(SettingsLayout.keyboardInset(keyboardTop: nil, height: 874, safeBottom: 34), 0)
+        XCTAssertEqual(SettingsLayout.keyboardInset(keyboardTop: 860, height: 874, safeBottom: 34), 0)
+
+        let row = SettingsLayout.RowSpec(hasIcon: true, valueWidth: nil, accessory: .chevron)
+        let layout = SettingsLayout(width: 402, nameHeight: 34, subtitleHeight: 21, cards: Array(repeating: Array(repeating: row, count: 4), count: 6))
+        // The bar above, the keyboard's 302 and the indicator's 34 below: 390 shows.
+        let insets = LayoutInsets(top: 114, left: 0, bottom: 336, right: 0)
+        let field = CGRect(x: 32, y: 960, width: 300, height: 22)
+        // Under the keyboard: its foot comes 24 over it (982 + 24 + 336 - 874).
+        XCTAssertEqual(layout.fieldOffset(field, offset: -114, viewport: 874, insets: insets), 468)
+        // Showing already: nothing moves.
+        XCTAssertNil(layout.fieldOffset(field, offset: 600, viewport: 874, insets: insets))
+        // Under the bar: its top comes 24 under it (960 - 24 - 114).
+        XCTAssertEqual(layout.fieldOffset(field, offset: 900, viewport: 874, insets: insets), 822)
+        // The page's top can't come lower than under the bar.
+        XCTAssertEqual(layout.fieldOffset(CGRect(x: 32, y: 20, width: 300, height: 22), offset: 300, viewport: 874, insets: insets), -114)
+        XCTAssertNil(layout.fieldOffset(CGRect(x: 32, y: 20, width: 300, height: 22), offset: -114, viewport: 874, insets: insets))
+        // Taller than what shows: its top.
+        XCTAssertEqual(layout.fieldOffset(CGRect(x: 32, y: 960, width: 300, height: 500), offset: -114, viewport: 874, insets: insets), 822)
+    }
+
     func testThePictureHeadsEitherKindOfPage() {
         typealias L = SettingsLayout
         let row = [L.RowSpec(hasIcon: true, accessory: .chevron)]
@@ -44,6 +73,42 @@ final class SettingsLayoutTests: XCTestCase {
         let searching = L(width: 390, nameHeight: 34, subtitleHeight: 22, cards: [row], searching: true, showsStrip: false, picture: 100)
         XCTAssertEqual(searching.picture, .zero)
         XCTAssertEqual(searching.cards[0].frame, CGRect(x: 16, y: 8, width: 358, height: 52))
+    }
+
+    /// Support's row under Profile: the boba a tile's 30 square where a
+    /// plain row's tile sits, its title where a plain row's title sits, both
+    /// held at the top; the line under the title wraps before the chevron
+    /// and the row grows down for it, as far below the words as the title
+    /// is from the top. Words never move the art or change its size.
+    func testAnArtRowKeepsATilesArtAtTheTopAndGrowsForItsWords() {
+        typealias L = SettingsLayout
+        XCTAssertEqual(L.artTextWidth(390), 264)
+        // One line of title (21) and two of the line under it (41).
+        let two = L(width: 390, nameHeight: 34, subtitleHeight: 22, cards: [[L.RowSpec(hasIcon: false, accessory: .chevron, art: L.ArtText(title: 21, subtitle: 41))]], showsStrip: false)
+        let row = two.cards[0].rows[0]
+        XCTAssertEqual(row.box, CGRect(x: 0, y: 0, width: 358, height: 95))
+        XCTAssertEqual(row.art, CGRect(x: 16, y: 11, width: 30, height: 30))
+        XCTAssertEqual(row.title, CGRect(x: 62, y: 15, width: 264, height: 22))
+        XCTAssertEqual(row.subtitle, CGRect(x: 62, y: 39, width: 264, height: 41))
+        XCTAssertEqual(row.chevron, CGRect(x: 334, y: 41, width: 8, height: 14))
+        XCTAssertNil(row.icon)
+        XCTAssertNil(row.separator)
+        // The art and title stand exactly where a plain row's tile and title do.
+        let plain = L(width: 390, nameHeight: 34, subtitleHeight: 22, cards: [[L.RowSpec(hasIcon: true, accessory: .chevron)]], showsStrip: false).cards[0].rows[0]
+        XCTAssertEqual(row.art, plain.icon)
+        XCTAssertEqual(row.title.origin, plain.title.origin)
+        // A title alone is a plain row's height.
+        let alone = L(width: 390, nameHeight: 34, subtitleHeight: 22, cards: [[L.RowSpec(hasIcon: false, accessory: .chevron, art: L.ArtText(title: 21, subtitle: 0))]], showsStrip: false).cards[0].rows[0]
+        XCTAssertEqual(alone.box.height, L.Metrics.row)
+        XCTAssertNil(alone.subtitle)
+        // At a large text size: the row grows to 212; the art stays put.
+        let tall = L(width: 390, nameHeight: 34, subtitleHeight: 22, cards: [[L.RowSpec(hasIcon: false, accessory: .chevron, art: L.ArtText(title: 60, subtitle: 120))]], showsStrip: false).cards[0].rows[0]
+        XCTAssertEqual(tall.box.height, 212)
+        XCTAssertEqual(tall.art, CGRect(x: 16, y: 11, width: 30, height: 30))
+        XCTAssertEqual(tall.title.minY, 15)
+        XCTAssertEqual(tall.subtitle?.maxY, 197)
+        // On a 320 phone the words get 194.
+        XCTAssertEqual(L.artTextWidth(320), 194)
     }
 
     /// Switching profiles keeps the page where it was, unless the new

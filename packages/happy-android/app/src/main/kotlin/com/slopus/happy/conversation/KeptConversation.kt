@@ -34,30 +34,48 @@ data class KeptConversation(
     val hasMore: Boolean,
     val agent: AgentInfo?,
     val mode: Mode?,
+    /** The agent's slash commands as last read; null when none were. */
+    val slashCommands: List<SlashCommand>? = null,
+    /** When the computer's history was last read in full (ms since 1970); null if never, or kept before it was. */
+    val syncedAt: Long? = null,
+    /** Its messages were checked against the protocol ([MessageCheck]) when read; false for a build's before that, read whole again. */
+    val checked: Boolean = true,
 ) {
     fun json(): JsonObject = buildJsonObject {
-        put("version", VERSION)
+        put("version", if (checked) VERSION else UNCHECKED)
         put("runs", JsonArray(runs.map(::runJson)))
         put("pending", JsonArray(pending.map(::messageJson)))
         put("hasMore", hasMore)
         agent?.let { put("agent", agentJson(it)) }
         mode?.let { put("mode", it.json()) }
+        slashCommands?.let { put("slashCommands", SlashCommand.json(it)) }
+        syncedAt?.let { put("syncedAt", it) }
     }
 
     companion object {
         /** desktop's window on a conversation nobody reads (connectHappyAgent's `trimHistory`), as iOS keeps. */
         const val KEPT_RUNS = 100
-        private const val VERSION = 1
+        /**
+         * 2: file blocks keep their kind, size on screen and thumbhash; 3: a message keeps why an agent wrote it
+         * and a pipeline run's result. A phone that kept them without reads them again. 4: messages were checked
+         * against the protocol as they came; a 3 still shows, unchecked, until the computer's history is read whole.
+         */
+        private const val VERSION = 4
+        private const val UNCHECKED = 3
 
         fun parse(value: JsonObject?): KeptConversation? {
             val o = value ?: return null
-            if ((o["version"] as? JsonPrimitive)?.content != VERSION.toString()) return null
+            val version = (o["version"] as? JsonPrimitive)?.content
+            if (version != VERSION.toString() && version != UNCHECKED.toString()) return null
             return KeptConversation(
-                runs = o["runs"].arr?.mapNotNull(Run::parse) ?: return null,
+                checked = version == VERSION.toString(),
+                runs = o["runs"].arr?.mapNotNull { Run.parse(it, checked = false) } ?: return null,
                 pending = o["pending"].arr.orEmpty().mapNotNull(Message::parse),
                 hasMore = o["hasMore"].bool ?: true,
                 agent = AgentInfo.parse(o["agent"]),
                 mode = Mode.parse(o["mode"]),
+                slashCommands = SlashCommand.parseAll(o["slashCommands"]),
+                syncedAt = (o["syncedAt"] as? JsonPrimitive)?.content?.toLongOrNull(),
             )
         }
 
@@ -65,6 +83,9 @@ data class KeptConversation(
             put("id", run.id)
             put("status", run.status)
             run.startedAt?.let { put("startedAt", it) }
+            run.endedAt?.let { put("endedAt", it) }
+            run.reason?.let { put("reason", it) }
+            if (run.standalone) put("kind", "standalone")
             put("messages", JsonArray(run.messages.map(::messageJson)))
         }
 
@@ -75,15 +96,35 @@ data class KeptConversation(
             put("content", JsonArray(message.content.map(::blockJson)))
             message.status?.let { put("status", it) }
             message.runId?.let { put("runId", it) }
-            putJsonObject("metadata") { message.senderAgentId?.let { put("senderAgentId", it) } }
+            putJsonObject("metadata") {
+                message.senderAgentId?.let { put("senderAgentId", it) }
+                message.senderAgentExplanation?.let { put("senderAgentExplanation", it) }
+                message.pipelineRun?.let { put("pipelineRun", it) }
+                message.genUiAction?.let { put("genUiAction", it) }
+                message.userId?.let { put("userId", it) }
+            }
             message.failure?.let { put("failure", it) }
             message.error?.let { put("error", it) }
+            message.undisplayable?.let { put("undisplayable", it) }
+            if (message.localId) put("localId", true)
         }
 
         private fun blockJson(block: Block): JsonObject = when (block) {
             is Block.Text -> buildJsonObject { put("type", "text"); put("text", block.text) }
             is Block.Reasoning -> buildJsonObject { put("type", "reasoning"); put("text", block.text) }
             is Block.Image -> buildJsonObject { put("type", "image"); put("mimeType", block.mimeType); put("data", block.data) }
+            is Block.File -> buildJsonObject {
+                put("type", "file")
+                put("attachment", block.attachment)
+                put("name", block.name)
+                block.mimeType?.let { put("mimeType", it) }
+                block.size?.let { put("size", it) }
+                block.kind?.let { put("kind", it) }
+                block.width?.let { put("width", it) }
+                block.height?.let { put("height", it) }
+                block.thumbhash?.let { put("thumbhash", it) }
+                block.scale?.let { put("scale", it) }
+            }
             is Block.ToolCall -> buildJsonObject {
                 put("type", "tool_call")
                 block.id?.let { put("id", it) }
@@ -91,6 +132,19 @@ data class KeptConversation(
                 put("status", block.status)
                 block.presentation?.let { put("presentation", presentationJson(it)) }
                 block.arguments?.let { put("arguments", it) }
+                // As history's omitToolData: a presented call's result is read again when opened.
+                val result = block.result?.takeIf { block.presentation == null }
+                if (result != null) put("result", result) else block.output?.let { putJsonObject("result") { put("output", it) } }
+                block.review?.let { review ->
+                    putJsonObject("review") {
+                        put("outcome", review.outcome)
+                        put("reason", review.reason)
+                        review.risk?.let { put("risk", it) }
+                        review.userAuthorization?.let { put("userAuthorization", it) }
+                        review.kind?.let { put("kind", it) }
+                    }
+                }
+                block.elevated?.let { put("elevated", it) }
             }
             is Block.Compaction -> buildJsonObject { put("type", "compaction"); put("status", block.status) }
             is Block.Unknown -> buildJsonObject { put("type", block.type) }
@@ -104,17 +158,41 @@ data class KeptConversation(
             }
             is Presentation.Exploration -> buildJsonObject {
                 put("type", "exploration")
-                put("operations", buildJsonArray { presentation.operations.forEach { add(buildJsonObject { put("name", it) }) } })
+                put(
+                    "operations",
+                    buildJsonArray {
+                        presentation.operations.forEach { op ->
+                            add(
+                                buildJsonObject {
+                                    put("kind", op.kind)
+                                    op.name?.let { put("name", it) }
+                                    op.target?.let { put("target", it) }
+                                    op.command?.let { put("command", it) }
+                                    op.query?.let { put("query", it) }
+                                    op.path?.let { put("path", it) }
+                                },
+                            )
+                        }
+                    },
+                )
             }
             is Presentation.Search -> buildJsonObject {
                 put("type", "search")
                 put("query", presentation.query)
                 put("target", presentation.target)
+                if (presentation.sources.isNotEmpty()) put(
+                    "sources",
+                    buildJsonArray { presentation.sources.forEach { add(buildJsonObject { put("title", it.title); put("url", it.url) }) } },
+                )
             }
             is Presentation.Media -> buildJsonObject {
                 put("type", "media")
                 put("items", JsonArray(presentation.items.map(::mediaJson)))
                 if (presentation.columns > 0) putJsonObject("layout") { put("type", "columns"); put("columns", presentation.columns) }
+            }
+            is Presentation.GenUi -> buildJsonObject {
+                put("type", "gen_ui")
+                presentation.document?.let { put("document", it) }
             }
             is Presentation.Artifact -> buildJsonObject {
                 put("type", "artifact")
@@ -124,6 +202,72 @@ data class KeptConversation(
                 presentation.version?.let { put("version", it) }
                 presentation.shows?.let { put("shows", it) }
             }
+            is Presentation.UserInput -> buildJsonObject {
+                put("type", "user_input")
+                put(
+                    "questions",
+                    buildJsonArray {
+                        presentation.prompts.forEach { prompt ->
+                            add(
+                                buildJsonObject {
+                                    put("id", prompt.id)
+                                    prompt.header?.let { put("header", it) }
+                                    put("question", prompt.question)
+                                    put("multiSelect", prompt.multiSelect)
+                                    put(
+                                        "options",
+                                        buildJsonArray {
+                                            prompt.options.forEach { option ->
+                                                add(buildJsonObject { put("label", option.label); option.description?.let { put("description", it) } })
+                                            }
+                                        },
+                                    )
+                                },
+                            )
+                        }
+                    },
+                )
+                putJsonObject("answers") {
+                    presentation.answers.forEach { (id, values) -> put(id, buildJsonArray { values.forEach { add(JsonPrimitive(it)) } }) }
+                }
+            }
+            is Presentation.FileDiff -> buildJsonObject {
+                put("type", "file_diff")
+                put(
+                    "files",
+                    buildJsonArray {
+                        presentation.files.forEach { file ->
+                            add(
+                                buildJsonObject {
+                                    put("path", file.path)
+                                    put("kind", file.kind)
+                                    file.added?.let { put("added", it) }
+                                    file.deleted?.let { put("deleted", it) }
+                                    put("hunks", buildJsonArray { file.hunks.forEach { add(hunkJson(it)) } })
+                                    file.language?.let { put("language", it) }
+                                    if (file.omittedLines > 0) put("omittedLines", file.omittedLines)
+                                },
+                            )
+                        }
+                    },
+                )
+                if (presentation.omittedFiles > 0) put("omittedFiles", presentation.omittedFiles)
+            }
+            is Presentation.AgentSpawn -> buildJsonObject {
+                put("type", "agent_spawn")
+                presentation.model?.let { name -> putJsonObject("model") { put("name", name) } }
+            }
+            is Presentation.Terminal -> buildJsonObject {
+                put("type", "background_terminal_interaction")
+                put("input", presentation.input)
+                presentation.command?.let { put("command", it) }
+            }
+        }
+
+        private fun hunkJson(hunk: Presentation.FileDiff.Hunk): JsonObject = buildJsonObject {
+            put("oldStart", hunk.oldStart)
+            put("newStart", hunk.newStart)
+            put("lines", buildJsonArray { hunk.lines.forEach { line -> add(buildJsonObject { put("kind", line.kind); put("text", line.text) }) } })
         }
 
         private fun mediaJson(item: MediaItem): JsonObject = buildJsonObject {

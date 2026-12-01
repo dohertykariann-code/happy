@@ -28,7 +28,8 @@
  * fixed in the source; the noise texture behind randomR replaced by
  * Paper's proceduralHash21 over the same 100-cell period; fwidth replaced
  * by forward differences of the grain one pixel right and one down, as on
- * Android.
+ * Android; the grain, which never moves, worked out once per size into a
+ * texture (`grain_field`) that every frame reads.
  */
 #if canImport(UIKit)
 import Metal
@@ -43,10 +44,20 @@ struct GrainPalette: Equatable {
 }
 
 /// Paper's Grain Gradient, "corners" shape, filling the view. It moves at
-/// Paper's default speed, about 30 frames a second (it moves slowly), while
-/// on screen and the app is active, and holds still with Reduce Motion (on
-/// Paper's frame 0). Without Metal a still gradient in the same colours
-/// stands in.
+/// Paper's default speed, at the display's rate (120 frames a second on
+/// ProMotion, 60 elsewhere), while on screen and the app is active, and holds
+/// still on Paper's frame 0 where `ShaderMotion` says (Reduce Motion, Low
+/// Power Mode, a hot phone). The first frame is drawn as the view goes on
+/// screen and shown in the same transaction, so the view never appears
+/// without its grain; frames after it are encoded and presented off the main
+/// thread (`GrainRenderer.queue`), so a swipe or a push is never waiting on
+/// a drawable. A frame still on its way when the next is due is skipped,
+/// not queued, and one asked for by a resize or a new palette is drawn once
+/// it lands. Only the corners move; the grain is
+/// drawn once per size (`GrainField`), so a frame costs the GPU about 1.5 ms
+/// on an iPhone 15 Pro Max rather than the whole grain over again (about
+/// 16 ms there, two 120 Hz frames). Without Metal a still gradient
+/// in the same colours stands in.
 final class GrainGradientView: UIView {
     var palette: GrainPalette {
         didSet { if palette != oldValue { paletteChanged() } }
@@ -58,6 +69,11 @@ final class GrainGradientView: UIView {
     private var last: CFTimeInterval?
     private var metalLayer: CAMetalLayer? { layer as? CAMetalLayer }
     private var fallback: CALayer?
+    /// The frame being drawn off the main thread, if one is.
+    private let inFlight = GrainInFlight()
+    private let field = GrainField()
+    /// A frame is in the layer: later ones may come a frame late.
+    private var shown = false
 
     override class var layerClass: AnyClass { GrainRenderer.shared == nil ? CALayer.self : CAMetalLayer.self }
 
@@ -76,7 +92,7 @@ final class GrainGradientView: UIView {
             fallback = still
         }
         let center = NotificationCenter.default
-        for name in [UIApplication.didBecomeActiveNotification, UIApplication.willResignActiveNotification, UIAccessibility.reduceMotionStatusDidChangeNotification] {
+        for name in [UIApplication.didBecomeActiveNotification, UIApplication.willResignActiveNotification, ShaderMotion.changed] {
             center.addObserver(self, selector: #selector(updateLink), name: name, object: nil)
         }
         paletteChanged()
@@ -90,40 +106,51 @@ final class GrainGradientView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if let window { metalLayer?.contentsScale = window.screen.scale }
+        // Off screen (a screen pushed over it) the field's 14 MB go; it is
+        // drawn again on the way back.
+        if window == nil { let field = field; GrainRenderer.queue.async { field.texture = nil } }
         updateLink()
-        render()
+        if !sizeDrawable() { render() }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if let metalLayer {
-            let scale = metalLayer.contentsScale
-            let drawable = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
-            if metalLayer.drawableSize != drawable {
-                metalLayer.drawableSize = drawable
-                render()
-            }
-        }
+        sizeDrawable()
         if let fallback {
             fallback.frame = bounds
             fallback.sublayers?.forEach { $0.frame = bounds }
         }
     }
 
+    /// The drawable at the view's size in pixels, drawn again if that
+    /// changed; true when it did.
+    @discardableResult
+    private func sizeDrawable() -> Bool {
+        guard let metalLayer else { return false }
+        let scale = metalLayer.contentsScale
+        let drawable = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
+        guard metalLayer.drawableSize != drawable else { return false }
+        metalLayer.drawableSize = drawable
+        render()
+        return true
+    }
+
     private var moves: Bool {
-        window != nil && renderer != nil && !UIAccessibility.isReduceMotionEnabled
+        window != nil && renderer != nil && ShaderMotion.allowed
             && UIApplication.shared.applicationState != .background
     }
 
     @objc private func updateLink() {
         guard moves, UIApplication.shared.applicationState == .active else {
             link?.invalidate(); link = nil; last = nil
-            if UIAccessibility.isReduceMotionEnabled { time = 0; render() }
+            if !ShaderMotion.allowed, time != 0 { time = 0; render() }
             return
         }
         guard link == nil else { return }
         let link = CADisplayLink(target: GrainTick(self), selector: #selector(GrainTick.tick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
+        // The screen's own rate: 120 on ProMotion, 60 elsewhere.
+        let rate = Float((window?.windowScene?.screen.maximumFramesPerSecond ?? 60) >= 120 ? 120 : 60)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: rate, preferred: rate)
         link.add(to: .main, forMode: .common)
         self.link = link
     }
@@ -132,12 +159,37 @@ final class GrainGradientView: UIView {
         // Time stands still while paused; it picks up where it stopped.
         if let last { time += link.timestamp - last }
         last = link.timestamp
-        render()
+        render(skippable: true)
     }
 
-    private func render() {
+    /// Draws the gradient as it stands. A tick's frame is `skippable`: the
+    /// next tick draws anyway.
+    private func render(skippable: Bool = false) {
         guard let renderer, let metalLayer, metalLayer.drawableSize.width > 0, metalLayer.drawableSize.height > 0 else { return }
-        renderer.draw(in: metalLayer, time: Float(time), palette: palette.resolved(for: traitCollection))
+        let palette = palette.resolved(for: traitCollection)
+        metalLayer.backgroundColor = palette.back.cgColor
+        let uniforms = GrainRenderer.uniforms(size: metalLayer.drawableSize, time: Float(time), palette: palette)
+        let target = GrainTarget(layer: metalLayer)
+        let field = field
+        if !shown {
+            // The first frame: drawn now and shown with the view, in this
+            // transaction, never a frame after it.
+            guard window != nil, inFlight.begin(orAfter: true) else { return }
+            metalLayer.presentsWithTransaction = true
+            let drawable = GrainRenderer.queue.sync { renderer.draw(in: target, field: field, uniforms: uniforms, withTransaction: true) }
+            drawable?.present()
+            shown = drawable != nil
+            if inFlight.end() { DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.render() } } }
+            return
+        }
+        metalLayer.presentsWithTransaction = false
+        guard inFlight.begin(orAfter: !skippable) else { return }
+        let inFlight = inFlight
+        GrainRenderer.queue.async { [weak self] in
+            renderer.draw(in: target, field: field, uniforms: uniforms)
+            guard inFlight.end() else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.render() } }
+        }
     }
 
     private func paletteChanged() {
@@ -194,6 +246,8 @@ private struct GrainPipeline: @unchecked Sendable {
     let device: MTLDevice
     let queue: MTLCommandQueue
     let pipeline: MTLRenderPipelineState
+    /// Draws a `GrainField`.
+    let fieldPipeline: MTLRenderPipelineState
 
     private init?() {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
@@ -204,6 +258,9 @@ private struct GrainPipeline: @unchecked Sendable {
             descriptor.fragmentFunction = library.makeFunction(name: "grain_fragment")
             descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
             pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+            descriptor.fragmentFunction = library.makeFunction(name: "grain_field")
+            descriptor.colorAttachments[0].pixelFormat = GrainField.pixelFormat
+            fieldPipeline = try device.makeRenderPipelineState(descriptor: descriptor)
         } catch {
             // A compiler that refuses the source gets the still gradient.
             return nil
@@ -213,23 +270,80 @@ private struct GrainPipeline: @unchecked Sendable {
     }
 }
 
-/// The one pipeline every gradient draws with.
-@MainActor
-private final class GrainRenderer {
+/// Whether a view's frame is being drawn; touched from the main thread
+/// and the render queue.
+private final class GrainInFlight: @unchecked Sendable {
+    private let lock = NSLock()
+    private var busy = false
+    private var again = false
+
+    /// Takes the slot, unless a frame has it; then, `orAfter`, that frame
+    /// is asked to be followed by another.
+    func begin(orAfter: Bool) -> Bool {
+        lock.withLock {
+            if busy { again = again || orAfter; return false }
+            busy = true
+            return true
+        }
+    }
+
+    /// Frees the slot; true when a frame was asked for meanwhile.
+    func end() -> Bool {
+        lock.withLock {
+            busy = false
+            defer { again = false }
+            return again
+        }
+    }
+}
+
+/// A view's grain and how much it changes over a pixel, for every pixel of
+/// its drawable: none of it moves, so it is drawn when the size changes
+/// and every frame reads it. Views of one size share one, so a screen
+/// pushed over another of its size draws none. Touched only on
+/// `GrainRenderer.queue`.
+private final class GrainField: @unchecked Sendable {
+    /// Half floats: off by under a thousandth, far below what 8-bit colour
+    /// shows. 14 MB on an iPhone 15 Pro Max.
+    static let pixelFormat = MTLPixelFormat.rg16Float
+    var texture: MTLTexture?
+}
+
+/// A view's Metal layer, handed to the render queue. CAMetalLayer's
+/// `nextDrawable` may be called from any thread; its size is set only on
+/// the main thread.
+private struct GrainTarget: @unchecked Sendable {
+    let layer: CAMetalLayer
+}
+
+/// The one pipeline every gradient draws with. Its Metal objects are
+/// thread-safe and never change, so any thread may draw.
+private final class GrainRenderer: @unchecked Sendable {
     static let shared = GrainRenderer()
+    /// Where frames after the first are encoded and presented.
+    static let queue = DispatchQueue(label: "happy.grain-gradient", qos: .userInitiated)
 
     let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+    private let fieldPipeline: MTLRenderPipelineState
+    /// Every field some view holds, for another of its size to share.
+    /// Touched only on `GrainRenderer.queue`.
+    private var fields: [WeakTexture] = []
+
+    private struct WeakTexture {
+        weak var texture: MTLTexture?
+    }
 
     private init?() {
         guard let compiled = GrainPipeline.compiled else { return nil }
         device = compiled.device
         queue = compiled.queue
         pipeline = compiled.pipeline
+        fieldPipeline = compiled.fieldPipeline
     }
 
-    private struct Uniforms {
+    struct Uniforms {
         var resolution: SIMD2<Float>
         var time: Float
         var pad: Float = 0
@@ -240,31 +354,72 @@ private final class GrainRenderer {
         var color3: SIMD4<Float>
     }
 
-    func draw(in layer: CAMetalLayer, time: Float, palette: GrainPalette) {
-        guard let drawable = layer.nextDrawable(), let buffer = queue.makeCommandBuffer() else { return }
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
-        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+    /// What the shader is told, read on the main thread where the colours resolve.
+    @MainActor static func uniforms(size: CGSize, time: Float, palette: GrainPalette) -> Uniforms {
         func rgba(_ color: UIColor) -> SIMD4<Float> {
             var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
             color.getRed(&r, green: &g, blue: &b, alpha: &a)
             return SIMD4(Float(r), Float(g), Float(b), Float(a))
         }
-        var uniforms = Uniforms(
-            resolution: SIMD2(Float(layer.drawableSize.width), Float(layer.drawableSize.height)),
+        return Uniforms(
+            resolution: SIMD2(Float(size.width), Float(size.height)),
             time: time,
             back: rgba(palette.back),
             color0: rgba(palette.colors[0]), color1: rgba(palette.colors[1]),
             color2: rgba(palette.colors[2]), color3: rgba(palette.colors[3])
         )
+    }
+
+    /// Draws a frame and presents it, or, `withTransaction`, hands it back
+    /// scheduled for the caller to present on the main thread.
+    @discardableResult
+    func draw(in target: GrainTarget, field: GrainField, uniforms: Uniforms, withTransaction: Bool = false) -> MTLDrawable? {
+        var uniforms = uniforms
+        guard let drawable = target.layer.nextDrawable(), let buffer = queue.makeCommandBuffer() else { return nil }
+        // The drawable's own size: the layer's may have changed since the
+        // uniforms were read, and the field is read pixel for pixel.
+        let width = drawable.texture.width, height = drawable.texture.height
+        uniforms.resolution = SIMD2(Float(width), Float(height))
+        if field.texture?.width != width || field.texture?.height != height {
+            fields.removeAll { $0.texture == nil }
+            field.texture = fields.lazy.compactMap(\.texture).first { $0.width == width && $0.height == height }
+        }
+        if field.texture == nil {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: GrainField.pixelFormat, width: width, height: height, mipmapped: false)
+            descriptor.usage = [.renderTarget, .shaderRead]
+            descriptor.storageMode = .private
+            guard let texture = device.makeTexture(descriptor: descriptor),
+                  let encoder = buffer.makeRenderCommandEncoder(descriptor: Self.pass(to: texture)) else { return nil }
+            encoder.setRenderPipelineState(fieldPipeline)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+            field.texture = texture
+            fields.append(WeakTexture(texture: texture))
+        }
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: Self.pass(to: drawable.texture)) else { return nil }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setFragmentTexture(field.texture, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
+        if withTransaction {
+            buffer.commit()
+            buffer.waitUntilScheduled()
+            return drawable
+        }
         buffer.present(drawable)
         buffer.commit()
+        return drawable
+    }
+
+    /// Every pixel of `texture` written, none of what it held read.
+    private static func pass(to texture: MTLTexture) -> MTLRenderPassDescriptor {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        return pass
     }
 }
 
@@ -378,17 +533,30 @@ float band(float mixer, float aa) {
   return smoothstep(.5 - .5 * SOFTNESS - aa, .5 + .5 * SOFTNESS + aa, clamp(mixer, 0., 1.));
 }
 
-fragment float4 grain_fragment(float4 position [[position]], constant Uniforms& u [[buffer(0)]]) {
-  float2 fragCoord = position.xy;
-  float t = .1 * (u.time + 7.);
-
-  // v_objectUV for fit contain: a square box the size of the shorter side,
-  // centred, y up.
-  float box = min(u.resolution.x, u.resolution.y);
-  float2 uv = fragCoord / u.resolution - .5;
+// v_objectUV for fit contain: a square box the size of the shorter side,
+// centred, y up.
+float2 object_uv(float2 fragCoord, float2 resolution) {
+  float2 uv = fragCoord / resolution - .5;
   uv.y = -uv.y;
-  float2 shape_uv = uv * u.resolution / box;
-  float2 grain_uv = shape_uv * box * .7;
+  return uv * resolution / min(resolution.x, resolution.y);
+}
+
+// The grain at each pixel and fwidth of it, neither of which moves: drawn
+// into a texture once per size, read by every frame.
+fragment float2 grain_field(float4 position [[position]], constant Uniforms& u [[buffer(0)]]) {
+  float2 grain_uv = object_uv(position.xy, u.resolution) * min(u.resolution.x, u.resolution.y) * .7;
+  float3 slow = float3(fbm(.002 * grain_uv + 10.), fbm(.003 * grain_uv), fbm(.001 * grain_uv));
+  float added = grain(grain_uv, slow);
+
+  // fwidth(shape): the grain one pixel right and one pixel down (y is up
+  // in grain_uv); the corners themselves barely change over a pixel.
+  float aa = abs(grain(grain_uv + float2(.7, 0.), slow) - added) + abs(grain(grain_uv - float2(0., .7), slow) - added);
+  return float2(added, aa);
+}
+
+fragment float4 grain_fragment(float4 position [[position]], constant Uniforms& u [[buffer(0)]], texture2d<float, access::read> field [[texture(0)]]) {
+  float t = .1 * (u.time + 7.);
+  float2 shape_uv = object_uv(position.xy, u.resolution);
 
   // Corners
   shape_uv *= .6;
@@ -402,13 +570,9 @@ fragment float4 grain_fragment(float4 position [[position]], constant Uniforms& 
   shape -= bl.x * bl.y * tr.x * tr.y;
   shape = 1. - smoothstep(0., 1., shape);
 
-  float3 slow = float3(fbm(.002 * grain_uv + 10.), fbm(.003 * grain_uv), fbm(.001 * grain_uv));
-  float added = grain(grain_uv, slow);
-  shape += added;
-
-  // fwidth(shape): the grain one pixel right and one pixel down (y is up
-  // in grain_uv); the corners themselves barely change over a pixel.
-  float aa = abs(grain(grain_uv + float2(.7, 0.), slow) - added) + abs(grain(grain_uv - float2(0., .7), slow) - added);
+  float2 grain_aa = field.read(uint2(position.xy)).rg;
+  shape += grain_aa.x;
+  float aa = grain_aa.y;
 
   shape = clamp(shape - .5 / COUNT, 0., 1.);
   float totalShape = smoothstep(0., SOFTNESS + 2. * aa, clamp(shape * COUNT, 0., 1.));

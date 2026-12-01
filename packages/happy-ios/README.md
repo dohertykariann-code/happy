@@ -1,7 +1,7 @@
 # happy-ios
 
-The native iOS client for Happy: Swift, UIKit and GRDB, ported from
-`packages/happy-app`. Read [AGENTS.md](AGENTS.md) before changing anything.
+The native iOS client for Happy: Swift, UIKit and GRDB.
+Read [AGENTS.md](AGENTS.md) before changing anything.
 It has the rules, the target layout and how to build on Linux (with `swift`
 and `xtool`) and on macOS (with XcodeGen and Xcode).
 
@@ -14,6 +14,30 @@ swift test --build-system native   # Linux or macOS: crypto, wire, store, sync, 
 xtool dev build                    # Linux: the dev app bundle, needs `xtool sdk`
 xcodegen && open Happy.xcodeproj   # macOS
 ```
+
+## Production continuation
+
+The native iOS app continues the existing `com.ex3ndr.happy` App Store Connect
+listing, following the React Native app's 1.8.0 (154) and the first native
+2.0.0 builds (155–157). The next production build is **2026.11.1 (158)**, for
+TestFlight. Development and preview keep their separate bundle identities and
+share the same version. The version is set once in `project.yml` (see
+[Versioning](AGENTS.md#versioning)); production's build number is set in
+`App/Info-Production.plist` and the Happy target's Release settings. The
+client header reads the bundled version. Keep the existing signing team and
+default Keychain access group so the RN credentials and Expo installation ID
+survive an in-place upgrade.
+
+Follow [the release skill](../../.agents/skills/release/SKILL.md) from a clean
+local `main` matching freshly fetched `origin/main`. Production signs manually
+with the distribution certificate and profile and uploads with the App Store
+Connect API key: the Xcode account on the release Mac has no access to this
+app. App Review submission and public release each need separate user
+authorization. An upload gets no tag: report its upload ID and binary
+SHA-256. When a build is released publicly on the App Store, tag its exact
+source commit `native-ios-<version>-build<build>`; that moves the version
+on (see [Versioning](AGENTS.md#versioning)). Never move an existing tag. No
+GitHub Release is needed for a native build.
 
 ## Native Mac app
 

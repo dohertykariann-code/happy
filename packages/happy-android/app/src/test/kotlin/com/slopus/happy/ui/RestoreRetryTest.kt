@@ -1,5 +1,6 @@
 package com.slopus.happy.ui
 
+import androidx.compose.ui.test.onNodeWithTag
 import android.os.Looper
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertContentDescriptionEquals
@@ -18,6 +19,7 @@ import com.slopus.happy.crypto.decodeBase64
 import com.slopus.happy.testing.FakeHappyServer
 import com.slopus.happy.testing.SoftwareKeys
 import com.slopus.happy.ui.onboarding.RestoreTags
+import com.slopus.happy.ui.start.InstallDesktopTags
 import com.slopus.happy.ui.start.StartTags
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -46,21 +48,24 @@ class RestoreRetryTest {
     val rule = createComposeRule()
 
     private val server = FakeHappyServer().start()
+    // Happy Cloud off: no toggle, and Start pairs a computer.
     private val graph = AppGraph(
         context = ApplicationProvider.getApplicationContext(),
         clientId = "android/test",
         defaultServerUrl = server.url,
         secureStoreKeys = SoftwareKeys(),
         databaseName = null,
-    )
+    ).also { it.happyCloud.set(false) }
 
     @After
     fun tearDown() = server.close()
 
+    /** From the first screen, or the next one where its ways in are, under ⋮. */
     private fun openRestore() {
-        rule.waitUntilAtLeastOneExists(hasTestTag(StartTags.CONTENT), 5_000)
+        rule.waitUntil(5_000) { rule.onAllNodes(hasTestTag(StartTags.CONTENT) or hasTestTag(InstallDesktopTags.CONTENT)).fetchSemanticsNodes().isNotEmpty() }
+        if (rule.onAllNodes(hasTestTag(InstallDesktopTags.CONTENT)).fetchSemanticsNodes().isEmpty()) rule.onNodeWithTag(StartTags.CONNECT).performClick()
         rule.onNodeWithContentDescription("More").performClick()
-        rule.onNodeWithText("Restore Legacy Account").performClick()
+        rule.onNodeWithText("Restore Happy CLI account").performClick()
     }
 
     /** The key the code on screen carries. */
@@ -146,7 +151,7 @@ class RestoreRetryTest {
         openRestore()
         val left = shownKey()
         rule.onNodeWithContentDescription("Back").performClick()
-        rule.waitUntilAtLeastOneExists(hasTestTag(StartTags.CONTENT), 5_000)
+        rule.waitUntilAtLeastOneExists(hasTestTag(InstallDesktopTags.CONTENT), 5_000)
         val leftAsks = asks(left)
         approve(left)
 

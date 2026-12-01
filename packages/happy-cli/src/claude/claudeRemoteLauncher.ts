@@ -26,7 +26,7 @@ import {
     withoutClaudeResumeArgs,
 } from "./utils/usageCapFailover";
 import { cleanupStdinAfterInk } from "@/utils/terminalStdinCleanup";
-import type { MessageParam, ContentBlockParam } from '@anthropic-ai/sdk/resources';
+import type { ContentBlockParam } from '@anthropic-ai/sdk/resources';
 
 interface PermissionsField {
     date: number;
@@ -292,10 +292,7 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
     }
 
     try {
-        let pending: {
-            message: MessageParam['content'];
-            mode: EnhancedMode;
-        } | null = null;
+        let pending: Awaited<ReturnType<Session['queue']['waitForMessagesAndGetAsString']>> = null;
         const resolvedConfigDir = session.claudeEnvVars?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR;
         const usageCapFailover = getUsageCapFailoverConfig(resolvedConfigDir);
         let launchClaudeEnvVars = session.claudeEnvVars;
@@ -347,18 +344,15 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         return permissionHandler.isAborted(toolCallId);
                     },
                     nextMessage: async () => {
-                        if (pending) {
-                            let p = pending;
-                            pending = null;
-                            permissionHandler.handleModeChange(p.mode.permissionMode);
-                            return p;
-                        }
-
-                        let msg = await session.queue.waitForMessagesAndGetAsString(controller.signal);
+                        // A held batch already crossed its query boundary. It
+                        // still needs the same image conversion as a fresh one.
+                        const held = pending;
+                        pending = null;
+                        const msg = held ?? await session.queue.waitForMessagesAndGetAsString(controller.signal);
 
                         // Check if mode has changed
                         if (msg) {
-                            if ((modeHash && msg.hash !== modeHash) || msg.isolate) {
+                            if (!held && ((modeHash && msg.hash !== modeHash) || msg.isolate)) {
                                 logger.debug('[remote]: mode has changed, pending message');
                                 pending = msg;
                                 return null;
@@ -425,6 +419,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                             slashCommands: metadata.slashCommands,
                             mcpServers: metadata.mcpServers,
                             skills: metadata.skills,
+                            // The model this turn runs: what the app's model chip shows while it has no pick.
+                            ...(metadata.model ? { currentModelCode: metadata.model } : {}),
                         }));
                     },
                     onUsageLimits: (patch) => {
@@ -502,6 +498,8 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                         pending = {
                             message: buildUsageCapFailoverPrompt(recap),
                             mode: mode ?? { permissionMode: 'default' },
+                            isolate: false,
+                            hash: '',
                         };
                         continue;
                     }

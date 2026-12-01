@@ -8,6 +8,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -282,11 +284,10 @@ class ChatLayoutTest {
         rule.onNodeWithText("online").assertExists()
         val bar = rule.node(HeaderTags.BAR).bounds
         val compose = rule.node(ChatScreenTags.COMPOSE).bounds
-        val more = rule.node(ChatScreenTags.MORE).bounds
         assertDp("compose touch target", 48, compose.right - compose.left)
-        assertDp("overflow touch target", 48, more.right - more.left)
         assertDp("compose centred in the bar", (bar.top + bar.bottom) / 2, (compose.top + compose.bottom) / 2)
-        assertDp("overflow after compose", compose.right, more.left)
+        // Compose alone, as iOS da5fda505 left it: the details open from the name.
+        rule.onNode(hasContentDescription("More") and hasAnyAncestor(hasTestTag(HeaderTags.BAR))).assertDoesNotExist()
         // Inverted: the newest row sits lowest, 8 above the composer.
         val agent = rule.node(MessageTags.AGENT).bounds
         val user = rule.node(MessageTags.USER).bounds
@@ -294,6 +295,34 @@ class ChatLayoutTest {
         val composer = rule.node(ComposerTags.COMPOSER).bounds
         val footer = rule.node(ChatListTags.FOOTER).bounds
         assertDp("8 under the footer", 8, composer.top - footer.bottom)
+    }
+
+    // iOS 7aee3a9b8: the account's link on its way takes the subtitle's place, a 14 spinner 5 before the words.
+    @Test
+    fun headerSaysTheLinkWithASpinner() {
+        var link by mutableStateOf(com.slopus.happy.connection.LinkState.WaitingForNetwork)
+        rule.setHappyContent {
+            ChatScreen(
+                state = ChatState(ChatSnapshot(listOf(userRow("Question")), loaded = true), session(), sessionLoaded = true, online = true),
+                draft = "",
+                bubbleColor = "gray",
+                actions = ChatScreenActions(),
+                slots = ChatScreenSlots(headerSubtitle = "1 tab"),
+                link = link,
+            )
+        }
+        val words = rule.onNodeWithText("waiting for network…", useUnmergedTree = true).bounds
+        val spinner = rule.node(LinkStatusTags.SPINNER).bounds
+        assertDp("14 wide", 14, spinner.right - spinner.left)
+        assertDp("5 before the words", 5, words.left - spinner.right)
+        assertDp("centred on their line", (words.top + words.bottom) / 2, (spinner.top + spinner.bottom) / 2)
+        val title = rule.node(HeaderTags.TITLE).bounds
+        link = com.slopus.happy.connection.LinkState.Online
+        rule.waitForIdle()
+        rule.onAllNodesWithTag(LinkStatusTags.SPINNER).assertCountEquals(0)
+        rule.onNodeWithText("waiting for network…").assertDoesNotExist()
+        rule.onNodeWithText("1 tab", useUnmergedTree = true).assertExists()
+        assertEquals("the words take the subtitle's place: the title stays put", title, rule.node(HeaderTags.TITLE).bounds)
     }
 
     // The header is glass: the transcript runs the full height under it, as the agent chat's does.
@@ -338,7 +367,6 @@ class ChatLayoutTest {
         }
         rule.onNode(hasContentDescription("Back") and hasRole(Role.Button)).assertExists()
         rule.node(ChatScreenTags.COMPOSE).assert(hasContentDescription("New chat") and hasRole(Role.Button))
-        rule.node(ChatScreenTags.MORE).assert(hasContentDescription("More") and hasRole(Role.Button))
         rule.onNode(hasContentDescription("Send") and hasRole(Role.Button)).assertExists()
         rule.onNode(hasSetTextAction()).assert(hasText("Draft"))
         rule.assertActionsLabelled()

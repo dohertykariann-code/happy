@@ -92,6 +92,10 @@ within a chat): `outbox` in `direct.sqlite` (agent,
 | Rename a task or bot | intent `rename`, title shown at once | — (no rename in the legacy app) |
 | Archive a task, bot or subtask | intent `archive` | intent `archive`: `session.archiving` kept through relaunch while it waits; one try now (`killSession`, else the server), the rest when the socket is back |
 | Leave a task / Surface | intent `leave` | intent `leave` (`leaveTask` RPC) |
+| Edit a document Surface | every change kept at once in `documents/<surfaceId>/`, sent in batches under a mutation ID a retry repeats, the rest sent on reconnect or after a relaunch with or without the editor open (`DocumentSync`, docs/DOCUMENT-EDITOR.md) | — |
+| Rename a Surface | intent `rename`, kind `surface` (`PATCH /v0/surfaces/:id`) | — |
+| Change a todo list (add, edit, check off, move, delete, restore) | intents `todo.create`, `todo.text`, `todo.status`, `todo.move`, one slot per todo and kind: shown at once over the list (`TodoReducer.overlay`), a todo's changes sent in the order made, the intent ID as the mutation ID and the todo ID as a creation's retry key; one the computer already has is dropped unsent; a 409 takes the computer's todo and sends the change again over it (3 tries, as desktop); any other 4xx is undone with a notice (`TodoLibrary`) | — |
+| See a Feed entry, Mark All Read | intents `feed.seen` (one slot per subject, `through` the entry's cursor) and `feed.readAll`: the dot and the count go at once (`FeedLibrary`), kept through a relaunch, the computer's answer closing the held entries; an older daemon's 404 counts as done, any other 4xx is dropped quietly | — (no Feed) |
 | Delete a session | — (no delete for agent work) | intent `delete`: gone here at once, a list read meanwhile doesn't bring it back (`LocalStore.deletePending`); refused, a full pass of the list brings it back |
 | Settings (mute, hide projects, Prioritizing, …) | `pendingSetting` (existing) | `pendingSettings` (existing) |
 | Permission mode / model | the dock's pick is kept locally and sent with the next message | kept in `composerState`, sent with the next message |
@@ -114,6 +118,9 @@ Not covered yet, and why:
   before. With the socket down, it is this phone that can't reach it, so
   the action waits.
 - Legacy rename, pin and unarchive: the legacy app has none.
+- The Feed's Following (follow, mute) and peeking are online only, as on
+  desktop: they act on the computer's subscriptions, which nothing on
+  the phone lays a pending change over yet.
 
 ## What is kept per account kind
 
@@ -123,7 +130,11 @@ Not covered yet, and why:
 | Chats | checkpoint `conversation:<agentId>`: every loaded message | `message` table, `chatHistory` paging state |
 | Profiles, team members | bootstrap `profile`, checkpoint `users` | `accountProfile` |
 | Avatars and pictures | `pictures/` (`OfflineFile.keepPicture`) | `session.avatar` descriptor + `AttachmentPictures` |
-| Artifact metadata | checkpoint `artifacts` | — |
+| Artifact metadata | checkpoint `artifacts`, one catalog per account held by its engine, deleted ones kept as tombstones (`?includeDeleted=true`) so the Feed can still name them | — |
+| Feed | checkpoint `feed`: the newest 200 entries (references only: no title, picture or text), the unread count and its cursor, and whether the computer keeps a feed | — |
+| What only the Feed names | checkpoint `feed-lookups`: agents, team users, projects, workspaces, artifacts and todos the bootstrap doesn't hold, read by ID (`FeedLookups`), read again on their events and after a gap | — |
+| Surfaces, todo lists | checkpoints `surface-catalog` and `todos:<surfaceId>`: each list opened, its deleted ones once shown, and the names of who added them | — |
+| Documents opened | `documents/<surfaceId>/`: the Yjs replica, local changes since, the batch on its way (`DocumentKeep`) | — |
 | Media | `media/` (`MediaStore`, docs/media.md) | `media/` beside `files/` |
 | Drafts | `drafts` in the offline folder | `draft`, `composerState` |
 | Pending actions | `intent`, `outbox`, `pendingSetting` | `intent`, `outbox`, `attachment`, `pendingSettings` |
@@ -174,8 +185,15 @@ says it under its name, with the same spinner.
 | No network path (`NetworkPath`, `NWPathMonitor`) | "Waiting for network…" | "waiting for network…" |
 | Reaching the server or computer | "Connecting…" | "connecting…" |
 | Connected, catching up | "Updating…" | "updating…" |
-| Offline for a reason home lists (agent only) | the name | "offline" |
 | Live | the name | the session's own status |
+
+**No link is ever offline.** There is no offline state: whatever account
+kind (a Happy Cloud or team server, a paired computer, a Happy account),
+a link that isn't connected while the phone has a network is
+"Connecting…", and it is asked again with backoff for as long as the
+account is there. What the network can't fix (a pairing to redo, a
+sign-in that ended, an update to install) home's notice says, in its own
+words, while the headers say "Connecting…".
 
 **One model per account, read by every header.** Each kind works its
 `LinkState` out of its own sources and feeds one `LinkIndicator`; home's
@@ -183,8 +201,11 @@ title and every chat of that account watch it, so they change together:
 
 - agent: `Session.headerState(status:snapshot:network:)`, from the
   pairing's check, the engine's snapshot and the path. An open stream is
-  the truth whatever the pairing's check last said; an engine error with
-  the stream down is `offline`.
+  the truth whatever the pairing's check last said. A stream down, for any
+  account (a server, a paired computer), is on its way back: "connecting"
+  until it is live again (`HomeSnapshot.reconnecting`), and home lists no
+  reason for it. The pairing answered with the stream not yet open is
+  "updating".
 - legacy: `LegacyLink`, the one reader of the session's socket status and
   catch-up streams (`AccountSession.statusUpdates`, `catchUpUpdates`). The
   socket retries for as long as the account is signed in, so a socket that
@@ -212,17 +233,13 @@ With Reduce Motion they only crossfade.
 ("Connecting…, Studio Mac"). A change that stands half a second is
 announced once while home is on screen; back live, "Online".
 
-**One statement per cause.** With no network path, home shows no
-"computer did not answer" notice: the title already says it, and so does
-a chat's, over its session's status. When the network is fine but the
-computer did not answer, home's notice says so in its own words and the
-title keeps the name rather than say "Connecting…" beside it; the notice
-is the clearer of the two, since it says which side is away. When the path
-comes back the account reconnects at once rather than at the end of its
-backoff (agent: `SyncEngine.reconnect`, which also drops the error from
-the offline spell, so the title says "Connecting…" until this try
-answers; legacy: `AccountSession.networkReturned`, a fresh socket), and
-what waited is sent.
+**One statement per cause.** A link that is only away (no network path,
+or a computer or server that doesn't answer) is said by the title alone,
+and a chat's, over its session's status; home shows no notice for it.
+When the path comes back the account reconnects at once rather than at
+the end of its backoff (agent: `SyncEngine.reconnect`; legacy:
+`AccountSession.networkReturned`, a fresh socket), and what waited is
+sent.
 
 ## Tests
 
@@ -242,8 +259,8 @@ what waited is sent.
 - `LinkTitleLayoutTests`, `ChatHeaderSpinnerLayoutTests` (HappyLayout):
   the status in the name's place and under a chat's name, long
   translations and narrow bars.
-- `HostedLinkTitleTests`: both homes through offline, connecting,
-  updating and live, the header held still and the frames mid-change; a
+- `HostedLinkTitleTests`: both homes through connecting, updating and
+  live, the header held still and the frames mid-change; a
   legacy chat's subtitle from the same link.
 - `HostedOfflineAgentTests`: a paired computer read online, then
   airplane mode: a chat read and a task archived offline, the app killed

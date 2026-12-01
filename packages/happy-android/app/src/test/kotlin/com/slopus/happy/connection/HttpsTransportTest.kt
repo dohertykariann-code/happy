@@ -16,6 +16,32 @@ import org.junit.Test
 import javax.net.ssl.SSLHandshakeException
 
 class HttpsTransportTest {
+    @Test fun diagnosticsCountOpenTlsFlowsAndCategoryResetWithoutMakingRequests() = runBlocking {
+        val (serverKeys, clientRoots) = certificates()
+        server(serverKeys).use { server ->
+            val transport = HttpsTransport(AgentOrigin.parse("https://localhost:${server.port}"), clientRoots.sslSocketFactory())
+            try {
+                assertEquals(0, transport.diagnostics().openFlows)
+                assertEquals(0, server.requestCount)
+                server.enqueue(MockResponse.Builder().addHeader("Content-Type", "text/event-stream").body("data: one\n\n").build())
+                val events = transport.stream("/v0/events/stream", "token")
+                val browser = transport.socket()
+                assertEquals(2, transport.diagnostics().openFlows)
+                transport.reset(RequestCategory.Query)
+                assertEquals(2, transport.diagnostics().openFlows)
+                transport.reset(RequestCategory.Realtime)
+                assertEquals(1, transport.diagnostics().openFlows)
+                events.close()
+                events.close()
+                assertEquals(1, transport.diagnostics().openFlows)
+                browser.close()
+                browser.close()
+                assertEquals(0, transport.diagnostics().openFlows)
+                assertEquals(1, server.requestCount)
+            } finally { transport.close() }
+        }
+    }
+
     @Test fun ownDeadlineIsUnavailableButCallerDeadlineRemainsCancellation() = runBlocking {
         val (serverKeys, clientRoots) = certificates()
         server(serverKeys).use { server ->
@@ -98,6 +124,26 @@ class HttpsTransportTest {
                     assertEquals("localhost:${server.port}", connect.headers["Host"])
                     assertEquals("Bearer token", connect.headers["Authorization"])
                 } finally { socket.close() }
+            } finally { transport.close() }
+        }
+    }
+
+    @Test fun requestsAskForGzipAndDecodeItButStreamsDoNot() = runBlocking {
+        val (serverKeys, clientRoots) = certificates()
+        server(serverKeys).use { server ->
+            val transport = HttpsTransport(AgentOrigin.parse("https://localhost:${server.port}"), clientRoots.sslSocketFactory())
+            try {
+                val packed = okio.Buffer().also { buffer -> okio.GzipSink(buffer).use { it.write(okio.Buffer().writeUtf8("{\"ok\":true}"), 11) } }
+                server.enqueue(MockResponse.Builder().addHeader("Content-Encoding", "gzip").body(packed).build())
+                assertEquals("{\"ok\":true}", transport.request("GET", "/v0/bootstrap", "token").text)
+                assertEquals("gzip", server.takeRequest().headers["Accept-Encoding"])
+                server.enqueue(MockResponse.Builder().body("plain").build())
+                assertEquals("plain", transport.request("GET", "/v0/x", "token", headers = mapOf("Accept-Encoding" to "identity")).text)
+                assertEquals(listOf("identity"), server.takeRequest().headers.values("Accept-Encoding"))
+                server.enqueue(MockResponse.Builder().addHeader("Content-Type", "text/event-stream").body("data: one\n\n").build())
+                val events = transport.stream("/v0/events/stream", "token")
+                events.close()
+                assertNull(server.takeRequest().headers["Accept-Encoding"])
             } finally { transport.close() }
         }
     }

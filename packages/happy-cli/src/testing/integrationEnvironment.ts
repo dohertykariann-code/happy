@@ -14,13 +14,11 @@ export type IntegrationEnvironment = {
     tmpDir: string;
     projectPath: string;
     serverPort: number;
-    expoPort: number;
 };
 
 type EnvironmentConfig = {
     projectPath: string;
     serverPort: number;
-    expoPort: number;
 };
 
 type EnvironmentsModule = {
@@ -66,7 +64,6 @@ export async function createIntegrationEnvironment(options?: { template?: Enviro
             tmpDir,
             projectPath: config.projectPath,
             serverPort: config.serverPort,
-            expoPort: config.expoPort,
         };
     } catch (error) {
         try {
@@ -89,7 +86,6 @@ export async function createIntegrationEnvironment(options?: { template?: Enviro
 
 export function applyEnvironmentToProcess(env: IntegrationEnvironment) {
     process.env.HAPPY_SERVER_URL = `http://localhost:${env.serverPort}`;
-    process.env.HAPPY_WEBAPP_URL = `http://localhost:${env.expoPort}`;
     process.env.HAPPY_HOME_DIR = join(env.envDir, 'cli', 'home');
     process.env.TMPDIR = env.tmpDir;
     process.env.HAPPY_PROJECT_DIR = env.projectPath;

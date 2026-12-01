@@ -7,7 +7,11 @@ extension TranslationCatalog {
     ///
     /// The two kinds of account are named by their products, Happy Agent
     /// and Happy CLI, which no language translates.
-    static let nativeSources: [String: [String: String]] = [
+    static let nativeSources: [String: [String: String]] = [feedSources, desktopMigrationSources, lowPowerShimmerSources, toolSectionsSources, genUISources, genUISecretSources, genUIClusterSecretSources, computeSources, terminalLinkSources].reduce(accountAndCommandSources) { all, area in
+        all.merging(area) { kept, added in kept.merging(added) { first, _ in first } }
+    }
+
+    private static let accountAndCommandSources: [String: [String: String]] = [
         "en": [
             "native.accountKind.addCLIAccount": "Add Happy CLI account",
             "native.accountKind.connectAgent": "Connect Happy Agent",
@@ -21,6 +25,14 @@ extension TranslationCatalog {
             "native.accountKind.agentUnreachable": "Can’t reach ${name}.\nCheck the Happy Agent connection, then reload.",
             "native.accountKind.restoreAnotherCLIAccount": "Restore a Happy CLI Account",
             "native.accountKind.restoreAnotherFooter": "Sign in to another Happy CLI account with its secret key, or with a phone that has it. This account stays here.",
+            "native.slashCommands.unavailable": "/${name} is no longer available.",
+            "native.slashCommands.busy": "/${name} can’t run right now. Try again when the agent is idle.",
+            "native.slashCommands.unreachable": "Couldn’t reach Happy Agent to run /${name}. Try again when it’s back.",
+            "native.slashCommands.refused": "Happy Agent couldn’t run /${name}.",
+            "native.slashCommands.notSaved": "/${name} could not be saved on this phone. Your text is still here.",
+            "native.slashCommands.kindSkill": "Skill",
+            "native.slashCommands.kindCompaction": "Compaction",
+            "native.settingsAccount.analyticsNotSaved": "Analytics is off for now, but the setting couldn’t be saved. It will be on again the next time Happy starts.",
         ],
         "ru": [
             "native.accountKind.addCLIAccount": "Добавить аккаунт Happy CLI",
@@ -35,6 +47,14 @@ extension TranslationCatalog {
             "native.accountKind.agentUnreachable": "Не удаётся связаться с ${name}.\nПроверьте подключение к Happy Agent и обновите страницу.",
             "native.accountKind.restoreAnotherCLIAccount": "Восстановить аккаунт Happy CLI",
             "native.accountKind.restoreAnotherFooter": "Войдите в другой аккаунт Happy CLI с помощью его секретного ключа или телефона, на котором он есть. Этот аккаунт останется здесь.",
+            "native.slashCommands.unavailable": "Команда /${name} больше недоступна.",
+            "native.slashCommands.busy": "Команду /${name} сейчас нельзя выполнить. Попробуйте снова, когда агент освободится.",
+            "native.slashCommands.unreachable": "Не удалось связаться с Happy Agent, чтобы выполнить /${name}. Попробуйте снова, когда связь вернётся.",
+            "native.slashCommands.refused": "Happy Agent не смог выполнить /${name}.",
+            "native.slashCommands.notSaved": "Не удалось сохранить /${name} на этом телефоне. Ваш текст остался здесь.",
+            "native.slashCommands.kindSkill": "Навык",
+            "native.slashCommands.kindCompaction": "Сжатие",
+            "native.settingsAccount.analyticsNotSaved": "Аналитика пока выключена, но настройку не удалось сохранить. Она снова включится при следующем запуске Happy.",
         ],
         "pl": [
             "native.accountKind.addCLIAccount": "Dodaj konto Happy CLI",
@@ -49,6 +69,14 @@ extension TranslationCatalog {
             "native.accountKind.agentUnreachable": "Nie można połączyć się z ${name}.\nSprawdź połączenie z Happy Agent i odśwież stronę.",
             "native.accountKind.restoreAnotherCLIAccount": "Przywróć konto Happy CLI",
             "native.accountKind.restoreAnotherFooter": "Zaloguj się na inne konto Happy CLI za pomocą jego klucza tajnego lub telefonu, na którym jest zalogowane. To konto tu zostanie.",
+            "native.slashCommands.unavailable": "Polecenie /${name} nie jest już dostępne.",
+            "native.slashCommands.busy": "Nie można teraz uruchomić /${name}. Spróbuj ponownie, gdy agent skończy pracę.",
+            "native.slashCommands.unreachable": "Nie udało się połączyć z Happy Agent, aby uruchomić /${name}. Spróbuj ponownie, gdy połączenie wróci.",
+            "native.slashCommands.refused": "Happy Agent nie mógł uruchomić /${name}.",
+            "native.slashCommands.notSaved": "Nie udało się zapisać /${name} na tym telefonie. Twój tekst nadal tu jest.",
+            "native.slashCommands.kindSkill": "Umiejętność",
+            "native.slashCommands.kindCompaction": "Kompaktowanie",
+            "native.settingsAccount.analyticsNotSaved": "Analityka jest na razie wyłączona, ale nie udało się zapisać ustawienia. Włączy się ponownie przy następnym uruchomieniu Happy.",
         ],
         "es": [
             "native.accountKind.addCLIAccount": "Añadir cuenta de Happy CLI",
@@ -63,6 +91,14 @@ extension TranslationCatalog {
             "native.accountKind.agentUnreachable": "No se puede acceder a ${name}.\nComprueba la conexión con Happy Agent y vuelve a cargar.",
             "native.accountKind.restoreAnotherCLIAccount": "Restaurar una cuenta de Happy CLI",
             "native.accountKind.restoreAnotherFooter": "Inicia sesión en otra cuenta de Happy CLI con su clave secreta o con un teléfono que la tenga. Esta cuenta se queda aquí.",
+            "native.slashCommands.unavailable": "El comando /${name} ya no está disponible.",
+            "native.slashCommands.busy": "No se puede ejecutar /${name} ahora. Inténtalo de nuevo cuando el agente esté libre.",
+            "native.slashCommands.unreachable": "No se pudo conectar con Happy Agent para ejecutar /${name}. Inténtalo de nuevo cuando vuelva.",
+            "native.slashCommands.refused": "Happy Agent no pudo ejecutar /${name}.",
+            "native.slashCommands.notSaved": "No se pudo guardar /${name} en este teléfono. Tu texto sigue aquí.",
+            "native.slashCommands.kindSkill": "Habilidad",
+            "native.slashCommands.kindCompaction": "Compactación",
+            "native.settingsAccount.analyticsNotSaved": "Las analíticas están desactivadas por ahora, pero no se pudo guardar el ajuste. Se volverán a activar la próxima vez que se inicie Happy.",
         ],
         "it": [
             "native.accountKind.addCLIAccount": "Aggiungi account Happy CLI",
@@ -77,6 +113,14 @@ extension TranslationCatalog {
             "native.accountKind.agentUnreachable": "Impossibile raggiungere ${name}.\nControlla la connessione a Happy Agent, poi ricarica.",
             "native.accountKind.restoreAnotherCLIAccount": "Ripristina un account Happy CLI",
             "native.accountKind.restoreAnotherFooter": "Accedi a un altro account Happy CLI con la sua chiave segreta o con un telefono che lo ha. Questo account resta qui.",
+            "native.slashCommands.unavailable": "Il comando /${name} non è più disponibile.",
+            "native.slashCommands.busy": "Impossibile eseguire /${name} adesso. Riprova quando l’agente è libero.",
+            "native.slashCommands.unreachable": "Impossibile raggiungere Happy Agent per eseguire /${name}. Riprova quando torna disponibile.",
+            "native.slashCommands.refused": "Happy Agent non è riuscito a eseguire /${name}.",
+            "native.slashCommands.notSaved": "Impossibile salvare /${name} su questo telefono. Il tuo testo è ancora qui.",
+            "native.slashCommands.kindSkill": "Abilità",
+            "native.slashCommands.kindCompaction": "Compattazione",
+            "native.settingsAccount.analyticsNotSaved": "Analytics è disattivato per ora, ma non è stato possibile salvare l’impostazione. Si riattiverà al prossimo avvio di Happy.",
         ],
         "pt": [
             "native.accountKind.addCLIAccount": "Adicionar conta do Happy CLI",
@@ -91,6 +135,14 @@ extension TranslationCatalog {
             "native.accountKind.agentUnreachable": "Não foi possível acessar ${name}.\nVerifique a conexão com o Happy Agent e recarregue.",
             "native.accountKind.restoreAnotherCLIAccount": "Restaurar uma conta do Happy CLI",
             "native.accountKind.restoreAnotherFooter": "Entre em outra conta do Happy CLI com a chave secreta dela ou com um telefone que a tenha. Esta conta continua aqui.",
+            "native.slashCommands.unavailable": "O comando /${name} não está mais disponível.",
+            "native.slashCommands.busy": "Não é possível executar /${name} agora. Tente novamente quando o agente estiver livre.",
+            "native.slashCommands.unreachable": "Não foi possível conectar ao Happy Agent para executar /${name}. Tente novamente quando ele voltar.",
+            "native.slashCommands.refused": "O Happy Agent não conseguiu executar /${name}.",
+            "native.slashCommands.notSaved": "Não foi possível salvar /${name} neste telefone. Seu texto continua aqui.",
+            "native.slashCommands.kindSkill": "Habilidade",
+            "native.slashCommands.kindCompaction": "Compactação",
+            "native.settingsAccount.analyticsNotSaved": "As análises estão desativadas por enquanto, mas não foi possível salvar a configuração. Elas serão ativadas novamente na próxima vez que o Happy for iniciado.",
         ],
         "ca": [
             "native.accountKind.addCLIAccount": "Afegeix un compte de Happy CLI",
@@ -105,6 +157,14 @@ extension TranslationCatalog {
             "native.accountKind.agentUnreachable": "No es pot accedir a ${name}.\nComprova la connexió amb Happy Agent i torna a carregar.",
             "native.accountKind.restoreAnotherCLIAccount": "Restaura un compte de Happy CLI",
             "native.accountKind.restoreAnotherFooter": "Inicia la sessió en un altre compte de Happy CLI amb la seva clau secreta o amb un telèfon que el tingui. Aquest compte es queda aquí.",
+            "native.slashCommands.unavailable": "L’ordre /${name} ja no està disponible.",
+            "native.slashCommands.busy": "Ara no es pot executar /${name}. Torna-ho a provar quan l’agent estigui lliure.",
+            "native.slashCommands.unreachable": "No s’ha pogut connectar amb Happy Agent per executar /${name}. Torna-ho a provar quan torni.",
+            "native.slashCommands.refused": "Happy Agent no ha pogut executar /${name}.",
+            "native.slashCommands.notSaved": "No s’ha pogut desar /${name} en aquest telèfon. El text encara és aquí.",
+            "native.slashCommands.kindSkill": "Habilitat",
+            "native.slashCommands.kindCompaction": "Compactació",
+            "native.settingsAccount.analyticsNotSaved": "Les analítiques estan desactivades de moment, però no s’ha pogut desar el paràmetre. Es tornaran a activar la propera vegada que s’iniciï Happy.",
         ],
         "zh-Hans": [
             "native.accountKind.addCLIAccount": "添加 Happy CLI 账户",
@@ -119,6 +179,14 @@ extension TranslationCatalog {
             "native.accountKind.agentUnreachable": "无法连接 ${name}。\n请检查与 Happy Agent 的连接，然后重新加载。",
             "native.accountKind.restoreAnotherCLIAccount": "恢复 Happy CLI 账户",
             "native.accountKind.restoreAnotherFooter": "用另一个 Happy CLI 账户的密钥，或用已登录该账户的手机登录它。此账户会保留在这里。",
+            "native.slashCommands.unavailable": "/${name} 已不可用。",
+            "native.slashCommands.busy": "现在无法运行 /${name}。请在代理空闲时重试。",
+            "native.slashCommands.unreachable": "无法连接 Happy Agent 来运行 /${name}。连接恢复后请重试。",
+            "native.slashCommands.refused": "Happy Agent 无法运行 /${name}。",
+            "native.slashCommands.notSaved": "无法在此手机上保存 /${name}。你的文字仍在这里。",
+            "native.slashCommands.kindSkill": "技能",
+            "native.slashCommands.kindCompaction": "压缩",
+            "native.settingsAccount.analyticsNotSaved": "分析暂时已关闭，但无法保存此设置。下次启动 Happy 时将重新开启。",
         ],
         "zh-Hant": [
             "native.accountKind.addCLIAccount": "新增 Happy CLI 帳戶",
@@ -133,6 +201,14 @@ extension TranslationCatalog {
             "native.accountKind.agentUnreachable": "無法連線到 ${name}。\n請檢查與 Happy Agent 的連線，然後重新載入。",
             "native.accountKind.restoreAnotherCLIAccount": "恢復 Happy CLI 帳戶",
             "native.accountKind.restoreAnotherFooter": "用另一個 Happy CLI 帳戶的金鑰，或用已登入該帳戶的手機登入它。此帳戶會保留在這裡。",
+            "native.slashCommands.unavailable": "/${name} 已無法使用。",
+            "native.slashCommands.busy": "現在無法執行 /${name}。請在代理閒置時重試。",
+            "native.slashCommands.unreachable": "無法連線到 Happy Agent 來執行 /${name}。連線恢復後請重試。",
+            "native.slashCommands.refused": "Happy Agent 無法執行 /${name}。",
+            "native.slashCommands.notSaved": "無法在這支手機上儲存 /${name}。你的文字仍在這裡。",
+            "native.slashCommands.kindSkill": "技能",
+            "native.slashCommands.kindCompaction": "壓縮",
+            "native.settingsAccount.analyticsNotSaved": "分析暫時已關閉，但無法儲存此設定。下次啟動 Happy 時將重新開啟。",
         ],
         "ja": [
             "native.accountKind.addCLIAccount": "Happy CLI アカウントを追加",
@@ -147,6 +223,14 @@ extension TranslationCatalog {
             "native.accountKind.agentUnreachable": "${name} に接続できません。\nHappy Agent との接続を確認してから、再読み込みしてください。",
             "native.accountKind.restoreAnotherCLIAccount": "Happy CLI アカウントを復元",
             "native.accountKind.restoreAnotherFooter": "別の Happy CLI アカウントに、そのシークレットキーか、そのアカウントがあるスマートフォンでサインインします。このアカウントはここに残ります。",
+            "native.slashCommands.unavailable": "/${name} は使用できなくなりました。",
+            "native.slashCommands.busy": "/${name} は今は実行できません。エージェントが空いてからもう一度お試しください。",
+            "native.slashCommands.unreachable": "/${name} を実行するために Happy Agent に接続できませんでした。接続が戻ってからもう一度お試しください。",
+            "native.slashCommands.refused": "Happy Agent は /${name} を実行できませんでした。",
+            "native.slashCommands.notSaved": "/${name} をこのスマートフォンに保存できませんでした。テキストはそのまま残っています。",
+            "native.slashCommands.kindSkill": "スキル",
+            "native.slashCommands.kindCompaction": "コンパクション",
+            "native.settingsAccount.analyticsNotSaved": "アナリティクスは一時的にオフになっていますが、設定を保存できませんでした。次回 Happy を起動すると再びオンになります。",
         ],
     ]
 }

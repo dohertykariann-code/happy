@@ -6,8 +6,6 @@
 <resources>
     <string name="conversation_details">チャットの詳細</string>
     <string name="conversation_offline">オフライン</string>
-    <string name="conversation_revoked">このデバイスは削除されました</string>
-    <string name="conversation_update_required">アップデートが必要です</string>
     <string name="conversation_unavailable">このエージェント接続はこのデバイスでは使えません。</string>
     <string name="conversation_empty">まだメッセージはありません。</string>
     <string name="conversation_read_only">この会話は別のエージェントが進めているため、メッセージを送れません。</string>
@@ -24,6 +22,7 @@
     <string name="conversation_tool_running">実行中</string>
     <string name="conversation_tool_failed">失敗</string>
     <string name="conversation_from_agent">別のエージェントから</string>
+    <string name="conversation_self_message">自分宛てのメッセージ</string>
     <string name="conversation_failure_resolved">再試行済み</string>
     <string name="conversation_compacting">会話を圧縮中…</string>
     <string name="conversation_compacted">会話を圧縮しました</string>
@@ -37,6 +36,17 @@
     <string name="conversation_permission_from">%1$s が許可を求めています</string>
     <string name="conversation_answer">回答</string>
     <string name="conversation_answer_placeholder">あなたの回答</string>
+    <string name="conversation_ask_choose_one">1つ選択</string>
+    <string name="conversation_ask_choose_any">複数選択可</string>
+    <string name="conversation_ask_reply_in_composer">メッセージ欄で返信</string>
+    <string name="conversation_ask_answered">回答済み</string>
+    <string name="conversation_ask_no_answer">回答なし</string>
+    <string name="conversation_ask_submit">送信</string>
+    <string name="conversation_ask_not_sent">回答を送信できませんでした: %1$s</string>
+    <string name="conversation_command_gone">/%1$s コマンドは利用できなくなりました。</string>
+    <string name="conversation_command_busy">今は /%1$s を実行できません。エージェントが待機中になってから再度お試しください。</string>
+    <string name="conversation_command_kind_skill">スキル</string>
+    <string name="conversation_command_kind_compaction">圧縮</string>
     <string name="conversation_secret_name">このシークレットの名前</string>
     <string name="conversation_secret_value_placeholder">値</string>
     <string name="conversation_secret_save">保存して回答</string>
@@ -73,21 +83,18 @@
     <string name="conversation_chief_unavailable">Chief of Staff を開けません</string>
     <string name="conversation_chief_missing">このコンピュータには Chief of Staff がいません。</string>
     <string name="conversation_mode_permission">権限</string>
-    <string name="conversation_mode_model">モデル</string>
-    <string name="conversation_mode_effort">エフォート</string>
     <string name="conversation_send">送信</string>
     <string name="conversation_stop">停止</string>
     <string name="conversation_attach_picture">画像を追加</string>
     <string name="conversation_remove_picture">画像を削除</string>
     <string name="conversation_composer_more">その他</string>
-    <string name="conversation_mode_label">モデル %1$s、エフォート %2$s</string>
-    <string name="conversation_mode_label_model_only">モデル %1$s</string>
-    <string name="conversation_mode_permission_item">権限: %1$s</string>
     <string name="conversation_pictures_too_large_title">画像が大きすぎます</string>
     <string name="conversation_pictures_too_large_message">これらの画像は合わせると 1 通のメッセージに収まりません。いくつか削除してもう一度送信してください。</string>
     <string name="conversation_problem_refused">エージェントが拒否しました（%1$d）。</string>
     <string name="conversation_problem_unknown">問題が発生しました。</string>
     <string name="conversation_problem_pictures">送信する画像を読み込めませんでした。</string>
+    <string name="conversation_problem_files_unavailable">このサーバーではまだファイルを添付できません。</string>
+    <string name="conversation_problem_file_too_large">%1$s は 25 MB を超えているため、ここでは送信できません。</string>
     <string name="conversation_failure_signin_missing">%1$s にサインインしていません。`%2$s` を実行してから再試行してください。</string>
     <string name="conversation_failure_cannot_authenticate">%1$s で認証できませんでした。サインイン設定を確認してから再試行してください。</string>
     <string name="conversation_failure_usage_limit">%1$s の利用上限に達しました。</string>
@@ -98,4 +105,10 @@
     <string name="conversation_failure_context_too_long">この会話はリセット後も %1$s には長すぎます。</string>
     <string name="conversation_failure_provider_disabled">%1$s はオフになっています。設定でオンにしてから再試行してください。</string>
     <string name="conversation_failure_internal">問題が発生しました: %1$s</string>
+    <string name="conversation_editor_expand">展開</string>
+    <string name="conversation_editor_collapse">折りたたむ</string>
+    <string name="problem_forbidden">その操作を行う権限がありません。</string>
+    <string name="conversation_role_read_only">この会話は読めますが、メッセージを送信する権限がありません。</string>
+    <string name="conversation_message_undisplayable">このメッセージを表示できませんでした。</string>
+    <string name="conversation_report_bug">バグを報告</string>
 </resources>

@@ -28,7 +28,12 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import com.slopus.happy.AppGraph
 import com.slopus.happy.R
+import com.slopus.happy.agent.WireProfileResponse
+import com.slopus.happy.agent.decode
+import kotlinx.coroutines.CancellationException
 import com.slopus.happy.ui.connect.LocalAddFlow
+import com.slopus.happy.ui.connection.LocalConnect
+import com.slopus.happy.ui.connection.LocalCloudSignOut
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.slopus.happy.ui.components.Avatar
 import com.slopus.happy.ui.components.avatar.AvatarPlaceholder
@@ -45,13 +50,16 @@ data class AccountMenuEntry(
     val id: String,
     /** The account's or agent's own name; null until known. */
     val name: String?,
-    /** A Happy account's server host, shown under its name when it isn't the default. */
+    /**
+     * Under its name: a Happy account's server host when it isn't the default; an agent connection's server, or who it
+     * is there where another connection here is to the same server.
+     */
     val detail: String? = null,
     val imageUrl: String? = null,
     val thumbhash: String? = null,
     val agent: Boolean = false,
     val active: Boolean = false,
-    /** Can't open as it is: revoked, or its server needs confirming. */
+    /** Can't open as it is: revoked, its server needs confirming, or it can't be unlocked on this phone. */
     val attention: Boolean = false,
     /** What its placeholder is picked by: a Happy account its id, an agent connection its computer's address ([AgentConnections.placeholderSeed]). */
     val seed: String = id,
@@ -74,22 +82,42 @@ data class AccountMenu(val entries: List<AccountMenuEntry> = emptyList()) {
 @Composable
 fun rememberAccountMenu(graph: AppGraph): AccountMenu {
     val registry by graph.accountStore.registry.collectAsStateWithLifecycle()
+    val unreadable by graph.accountStore.unreadable.collectAsStateWithLifecycle()
+    val open by graph.openAccount.collectAsStateWithLifecycle()
+    val cantUnlock = stringResource(R.string.account_unlock_failed_short)
     val agents by graph.agentConnections.accounts.collectAsStateWithLifecycle()
     val seeds by produceState(emptyMap<String, String>(), agents) {
         value = agents.mapNotNull { agent -> graph.agentConnections.placeholderSeed(agent.id)?.let { agent.id to it } }.toMap()
     }
+    // Connections to one server as different members read alike: each says who it is there, by `GET /v0/profile`'s email
+    // (else name), once that answers.
+    val shared = remember(agents) { agents.filter { it.server != null }.groupBy { it.server }.values.filter { it.size > 1 }.flatten().map { it.id }.toSet() }
+    val members by produceState(emptyMap<String, String>(), shared) {
+        value = shared.mapNotNull { id ->
+            val profile = try {
+                graph.agentSessions.session(id)?.client?.decode<WireProfileResponse>("GET", "/v0/profile")?.profile
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            listOfNotNull(profile?.email, profile?.name).map(String::trim).firstOrNull(String::isNotEmpty)?.let { id to it }
+        }.toMap()
+    }
     val defaultUrl = graph.serverConfig.defaultUrl
-    return remember(registry, agents, seeds, defaultUrl) {
+    return remember(registry, unreadable, open, cantUnlock, agents, seeds, members, defaultUrl) {
         AccountMenu(
             registry.ordered.map { entry ->
+                // Still here, but its item can't be read: picked, its page opens (AppGraph.requestUnlock). The open one read already.
+                val locked = !unreadable.readable(entry) && open.id != entry.id
                 AccountMenuEntry(
                     id = entry.id,
                     name = entry.display?.name ?: entry.display?.username,
-                    detail = entry.serverUrl.takeIf { it != defaultUrl }?.let { url -> runCatching { java.net.URI(url).host }.getOrNull() ?: url },
+                    detail = if (locked) cantUnlock else entry.serverUrl.takeIf { it != defaultUrl }?.let { url -> runCatching { java.net.URI(url).host }.getOrNull() ?: url },
                     imageUrl = entry.display?.avatarUrl,
                     thumbhash = entry.display?.avatarThumbhash,
                     active = registry.activeId == entry.id,
-                    attention = !entry.serverConfirmed,
+                    attention = !entry.serverConfirmed || locked,
                 )
             } + agents.sortedBy { it.addedAt }.map { agent ->
                 AccountMenuEntry(
@@ -100,7 +128,8 @@ fun rememberAccountMenu(graph: AppGraph): AccountMenu {
                     thumbhash = agent.thumbhash,
                     agent = true,
                     active = registry.activeId == agent.id,
-                    attention = agent.revoked,
+                    attention = agent.revoked || agent.signInRequired,
+                    detail = members[agent.id] ?: agent.server?.let { com.slopus.happy.ui.connection.host(it) },
                 )
             },
         )
@@ -110,7 +139,8 @@ fun rememberAccountMenu(graph: AppGraph): AccountMenu {
 object AccountMenuTags {
     const val BUTTON = "accountMenu.button"
     const val MENU = "accountMenu.menu"
-    const val ADD = "accountMenu.add"
+    const val CONNECT = "accountMenu.connect"
+    const val CLOUD_SIGN_OUT = "accountMenu.cloudSignOut"
     fun entry(id: String) = "accountMenu.entry.$id"
 }
 
@@ -137,80 +167,137 @@ object AccountMenuSpec {
  * title follows 12 after it. Tapped, a Material menu ([HappyDropdownMenu])
  * of every Happy account and agent connection on the phone (avatar, name,
  * the server or kind under it; the open one checked, one needing attention
- * flagged), then Add, which scans a code and adds the Happy account or
- * agent connection it is for ([LocalAddFlow]). Picking one switches.
+ * flagged), then Connect ([LocalConnect]): Happy Cloud or Local Happy
+ * while Happy Cloud is offered, else Add's scanner ([LocalAddFlow]).
+ * Picking one switches.
  * Outside a top app bar, where the slot is not already 4 in, pass a 0 [inset].
  */
 @Composable
 fun AccountMenuButton(
     menu: AccountMenu,
     onSwitch: (String) -> Unit,
-    onAdd: () -> Unit = LocalAddFlow.current?.let { it::scan } ?: {},
+    onConnect: () -> Unit = rememberConnectAction(),
     inset: Dp = AccountMenuSpec.buttonInset,
 ) {
-    val colors = HappyTheme.colors
     var open by remember { mutableStateOf(false) }
-    val active = menu.active
-    val label = stringResource(R.string.account_menu_title)
-    val interaction = remember { MutableInteractionSource() }
     Box(Modifier.padding(horizontal = inset)) {
+        AccountAvatarButton(menu, stringResource(R.string.account_menu_title), AccountMenuTags.BUTTON) { open = true }
+        AccountMenuDropdown(menu, open, { open = false }, onSwitch, onConnect)
+    }
+}
+
+/** The open account's 32 avatar in a 48 target, the account menu's button. Read as [label], then the name. */
+@Composable
+fun AccountAvatarButton(menu: AccountMenu, label: String, tag: String, onClick: () -> Unit) {
+    val colors = HappyTheme.colors
+    val active = menu.active
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .size(AccountMenuSpec.button)
+            .clickable(interaction, indication = null, role = Role.Button, onClickLabel = label, onClick = onClick)
+            .semantics { contentDescription = active?.name?.let { "$label, $it" } ?: label }
+            .testTag(tag),
+        contentAlignment = Alignment.Center,
+    ) {
         Box(
-            modifier = Modifier
-                .size(AccountMenuSpec.button)
-                .clickable(interaction, indication = null, role = Role.Button, onClickLabel = label) { open = true }
-                .semantics { contentDescription = active?.name?.let { "$label, $it" } ?: label }
-                .testTag(AccountMenuTags.BUTTON),
+            Modifier.size(AccountMenuSpec.ripple).clip(CircleShape).indication(interaction, ripple()),
             contentAlignment = Alignment.Center,
         ) {
-            Box(
-                Modifier.size(AccountMenuSpec.ripple).clip(CircleShape).indication(interaction, ripple()),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (active != null) {
-                    // The button moves; the menu's rows stay still, as happy-ios's system menu does.
-                    Avatar(active.seed, AccountMenuSpec.avatar, imageUri = active.imageUrl, thumbhash = active.thumbhash, animated = active.liveSeed != null)
-                } else {
-                    Icon(Ionicon.PersonCircleOutline, AccountMenuSpec.avatar, colors.header.tint)
-                }
+            if (active != null) {
+                // The button moves; the menu's rows stay still, as happy-ios's system menu does.
+                Avatar(active.seed, AccountMenuSpec.avatar, imageUri = active.imageUrl, thumbhash = active.thumbhash, animated = active.liveSeed != null)
+            } else {
+                Icon(Ionicon.PersonCircleOutline, AccountMenuSpec.avatar, colors.header.tint)
             }
         }
-        HappyDropdownMenu(
-            expanded = open,
-            onDismissRequest = { open = false },
-            offset = AccountMenuSpec.menuOffset,
-            modifier = Modifier.testTag(AccountMenuTags.MENU),
-        ) {
-            for (entry in menu.entries) {
-                HappyMenuItem(
-                    label = entry.name ?: stringResource(if (entry.agent) R.string.account_menu_unnamed_agent else R.string.account_menu_unnamed_account),
-                    supporting = entry.detail ?: if (entry.agent) stringResource(R.string.account_menu_agent) else null,
-                    leading = { Avatar(entry.seed, AccountMenuSpec.rowAvatar, imageUri = entry.imageUrl, thumbhash = entry.thumbhash, animated = false) },
-                    trailing = if (entry.attention && !entry.active) {
-                        { Icon(Ionicon.AlertCircleOutline, AccountMenuSpec.attentionIcon, colors.textDestructive) }
-                    } else {
-                        null
-                    },
-                    selected = entry.active,
-                    onClick = {
-                        open = false
-                        if (!entry.active) onSwitch(entry.id)
-                    },
-                    modifier = Modifier.testTag(AccountMenuTags.entry(entry.id)),
-                )
-            }
-            if (menu.entries.isNotEmpty()) HappyMenuDivider()
+    }
+}
+
+/** Connect ([LocalConnect]), or Add's scanner where nothing provides it. */
+@Composable
+fun rememberConnectAction(): () -> Unit {
+    val connect = LocalConnect.current
+    val add = LocalAddFlow.current
+    return connect ?: remember(add) { { add?.scan() } }
+}
+
+/**
+ * The account menu's drop-down ([AccountMenuButton]'s, and the drawer
+ * header's): every account (the open one checked), then Connect, and,
+ * while Happy Cloud isn't offered and the account is signed in, Sign out
+ * of Happy Cloud ([LocalCloudSignOut]).
+ */
+@Composable
+internal fun AccountMenuDropdown(
+    menu: AccountMenu,
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    onSwitch: (String) -> Unit,
+    onConnect: () -> Unit,
+    offset: DpOffset = AccountMenuSpec.menuOffset,
+    onCloudSignOut: (() -> Unit)? = LocalCloudSignOut.current,
+) {
+    val colors = HappyTheme.colors
+    HappyDropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        offset = offset,
+        modifier = Modifier.testTag(AccountMenuTags.MENU),
+    ) {
+        for (entry in menu.entries) {
+            // The two kinds (iOS 64edb6a34): an agent connection is Happy Agent, a relay account Happy CLI. One
+            // with no name of its own goes by its kind; the rows look alike, so TalkBack hears the kind after the name.
+            val kind = stringResource(if (entry.agent) R.string.account_kind_agent else R.string.account_kind_cli)
+            val name = entry.name ?: kind
             HappyMenuItem(
-                label = stringResource(R.string.account_menu_add),
+                label = name,
+                labelMaxLines = 2,
+                supporting = entry.detail,
+                leading = { Avatar(entry.seed, AccountMenuSpec.rowAvatar, imageUri = entry.imageUrl, thumbhash = entry.thumbhash, animated = false) },
+                trailing = if (entry.attention && !entry.active) {
+                    { Icon(Ionicon.AlertCircleOutline, AccountMenuSpec.attentionIcon, colors.textDestructive) }
+                } else {
+                    null
+                },
+                selected = entry.active,
+                onClick = {
+                    onDismiss()
+                    if (!entry.active) onSwitch(entry.id)
+                },
+                modifier = Modifier
+                    .semantics { contentDescription = if (name == kind) name else "$name, $kind" }
+                    .testTag(AccountMenuTags.entry(entry.id)),
+            )
+        }
+        if (menu.entries.isNotEmpty()) HappyMenuDivider()
+        // One way to add, as iOS's account switcher: Happy Cloud or Local Happy.
+        HappyMenuItem(
+            label = stringResource(R.string.account_menu_connect),
+            leading = {
+                Box(Modifier.size(AccountMenuSpec.rowAvatar), contentAlignment = Alignment.Center) {
+                    Icon(Ionicon.Add, AccountMenuSpec.addIcon, colors.text)
+                }
+            },
+            onClick = {
+                onDismiss()
+                onConnect()
+            },
+            modifier = Modifier.testTag(AccountMenuTags.CONNECT),
+        )
+        if (onCloudSignOut != null) {
+            HappyMenuItem(
+                label = stringResource(R.string.cloud_sign_out),
                 leading = {
                     Box(Modifier.size(AccountMenuSpec.rowAvatar), contentAlignment = Alignment.Center) {
-                        Icon(Ionicon.QrCodeOutline, AccountMenuSpec.addIcon, colors.text)
+                        Icon(Ionicon.LogOutOutline, AccountMenuSpec.addIcon, colors.text)
                     }
                 },
                 onClick = {
-                    open = false
-                    onAdd()
+                    onDismiss()
+                    onCloudSignOut()
                 },
-                modifier = Modifier.testTag(AccountMenuTags.ADD),
+                modifier = Modifier.testTag(AccountMenuTags.CLOUD_SIGN_OUT),
             )
         }
     }

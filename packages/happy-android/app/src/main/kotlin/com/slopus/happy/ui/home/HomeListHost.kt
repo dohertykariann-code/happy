@@ -1,5 +1,7 @@
 package com.slopus.happy.ui.home
 
+import com.slopus.happy.ui.migration.MigrationPath
+
 import com.slopus.happy.ui.rememberHomeAccountSwitch
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
@@ -17,6 +19,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.slopus.happy.AppGraph
 import com.slopus.happy.BuildConfig
+import com.slopus.happy.OpenAccount
+import com.slopus.happy.ui.call.rememberMicrophonePermission
 import com.slopus.happy.R
 import com.slopus.happy.ui.connect.EnterTerminalUrlPrompt
 import com.slopus.happy.ui.connect.rememberTerminalConnect
@@ -47,6 +51,8 @@ class HomeListScope(
      */
     val listState: LazyListState,
     val syncing: Boolean = false,
+    /** The migration card over the list, if it shows. */
+    val migration: MigrationPath? = null,
 )
 
 /**
@@ -74,6 +80,11 @@ fun HomeListHost(graph: AppGraph, navigation: HomeNavigation, phone: Boolean = f
         if (graph.changelog.lastViewedTitle.value.isEmpty() && latestChangelog.isNotEmpty()) graph.changelog.markViewed(latestChangelog)
     }
     val update = HomeUpdate.resolve(updateUrl, lastViewedChangelog.isNotEmpty() && graph.changelog.hasUnread(latestChangelog))
+    // PostHog's flag brings the migration card; a paired Happy Agent takes it away; its x hides that path's card on this phone.
+    val migrationNote by graph.migrationNote.collectAsStateWithLifecycle()
+    val agents by graph.agentConnections.accounts.collectAsStateWithLifecycle()
+    val closedMigrations by graph.desktopMigration.closed.collectAsStateWithLifecycle()
+    val migration = MigrationPath.shown(migrationNote, agents, serverAgent = state?.hasServerAgent == true, closed = closedMigrations)
     val uriHandler = LocalUriHandler.current
     var alert by remember { mutableStateOf<Alert?>(null) }
     val showAlert = remember { { next: Alert -> alert = next } }
@@ -87,6 +98,11 @@ fun HomeListHost(graph: AppGraph, navigation: HomeNavigation, phone: Boolean = f
         onDuplicate = { duplicating = it },
         showAlert = showAlert,
     )
+    // A refusal no screen waited on, said once here (iOS a4049a03a).
+    val refusal by services.archiver.refusal.collectAsStateWithLifecycle()
+    LaunchedEffect(refusal, menus) {
+        refusal?.let { menus.report(it); services.archiver.heard() }
+    }
     val context = LocalContext.current
     // ProjectHomeList's "+": an empty chat on a new workspace of that project, on the phone and in the tablet's detail.
     val onCreateWorkspace = remember(services, context, navigation) {
@@ -120,7 +136,7 @@ fun HomeListHost(graph: AppGraph, navigation: HomeNavigation, phone: Boolean = f
         HomeListCallbacks(
             onOpen = onOpenSession,
             onMenu = menus::open,
-            onArchive = menus::archive,
+            onArchive = menus::swipe,
             onSetArchiveHidden = { hidden -> graph.settings.change { it.copy(hideInactiveSessions = hidden) } },
             onToggleProject = { id ->
                 graph.localSettings.change { it.copy(expandedProjects = it.expandedProjects + (id to it.expandedProjects[id].let { open -> open != true })) }
@@ -139,7 +155,13 @@ fun HomeListHost(graph: AppGraph, navigation: HomeNavigation, phone: Boolean = f
     var enteringUrl by remember { mutableStateOf(false) }
     connect.onUnavailable = { enteringUrl = true }
     val switchAccount = rememberHomeAccountSwitch(graph)
-    val actions = remember(navigation, uriHandler, connect, switchAccount) {
+    // Voice, as an agent connection's home has it: a call on this account (ui/call).
+    val open by graph.openAccount.collectAsStateWithLifecycle()
+    val microphone = rememberMicrophonePermission()
+    val voice = remember(graph, open, microphone) {
+        (open as? OpenAccount.Happy)?.id?.let { id -> { graph.calls.startCli(id) { microphone.request().granted } } }
+    }
+    val actions = remember(navigation, uriHandler, connect, switchAccount, voice) {
         HomeScreenActions(
             onSettings = navigation.onSettings,
             onNewSession = navigation.onNewSession,
@@ -149,6 +171,9 @@ fun HomeListHost(graph: AppGraph, navigation: HomeNavigation, phone: Boolean = f
             onSwitchAccount = switchAccount,
             onLinkComputer = connect::scan,
             onCompose = navigation.onCompose,
+            onMigration = navigation.onMigration,
+            onCloseMigration = graph.desktopMigration::close,
+            onVoice = voice,
         )
     }
 
@@ -167,7 +192,7 @@ fun HomeListHost(graph: AppGraph, navigation: HomeNavigation, phone: Boolean = f
     }
 
     ProvideAvatarSettings(settings) {
-        content(HomeListScope(state, connection, settings.sessionListGrouping, callbacks, actions, update, navigation, listState, syncing))
+        content(HomeListScope(state, connection, settings.sessionListGrouping, callbacks, actions, update, navigation, listState, syncing, migration))
     }
     duplicating?.let { session ->
         DuplicateSheet(
