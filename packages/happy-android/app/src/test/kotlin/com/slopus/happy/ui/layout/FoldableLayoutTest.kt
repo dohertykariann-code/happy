@@ -23,7 +23,8 @@ import androidx.compose.ui.unit.width
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.slopus.happy.agent.AgentFeed
 import com.slopus.happy.agent.AgentLinkStatus
-import com.slopus.happy.artifacts.ArtifactRef
+import com.slopus.happy.artifacts.ArtifactCatalogFeed
+import com.slopus.happy.artifacts.ArtifactSummary
 import com.slopus.happy.chat.ChatMessage
 import com.slopus.happy.chat.ChatReduction
 import com.slopus.happy.chat.ChatSessionInfo
@@ -36,7 +37,6 @@ import com.slopus.happy.conversation.ConversationState
 import com.slopus.happy.conversation.Message
 import com.slopus.happy.conversation.Mode
 import com.slopus.happy.conversation.Presentation
-import com.slopus.happy.conversation.Todo
 import com.slopus.happy.data.SessionRecord
 import com.slopus.happy.model.HomeModelFixtures.machine
 import com.slopus.happy.model.HomeModelFixtures.machineMetadata
@@ -44,7 +44,6 @@ import com.slopus.happy.model.HomeModelFixtures.metadata
 import com.slopus.happy.model.HomeModelFixtures.session
 import com.slopus.happy.model.SessionListGrouping
 import com.slopus.happy.net.ConnectionStatus
-import com.slopus.happy.ui.artifacts.ArtifactListState
 import com.slopus.happy.ui.artifacts.ArtifactsScreen
 import com.slopus.happy.ui.artifacts.ArtifactsTags
 import com.slopus.happy.ui.assertDp
@@ -64,10 +63,6 @@ import com.slopus.happy.ui.connection.AgentHomeActions
 import com.slopus.happy.ui.connection.AgentHomeLayoutTest
 import com.slopus.happy.ui.connection.AgentHomeScreen
 import com.slopus.happy.ui.connection.AgentHomeTags
-import com.slopus.happy.ui.connection.AgentPlacesTags
-import com.slopus.happy.ui.connection.PlaceRead
-import com.slopus.happy.ui.connection.SurfaceBody
-import com.slopus.happy.ui.connection.SurfaceScreen
 import com.slopus.happy.ui.conversation.AgentPageActions
 import com.slopus.happy.ui.conversation.AgentPageFixtures
 import com.slopus.happy.ui.conversation.AgentPageScreen
@@ -242,10 +237,10 @@ abstract class FoldableLayoutTest(
         val row = rule.node(AgentHomeTags.row("agent-ab1")).bounds
         val card = DpRect(row.left + ContentTokens.inset, row.top, row.right - ContentTokens.inset, row.bottom)
         assertOnKeylines("agent home", null, null, card)
-        // The bar's outer glyphs stand on the content inside the cards: the first row's mark, the dots at the rows' ends.
+        // The bar's outer glyphs stand on the content inside the cards: the first row's mark, the status slots at the rows' ends.
         val mark = first(AgentHomeTags.ROW_MARK)
-        val dot = first(AgentHomeTags.ROW_DOT)
-        assertOnRowContent("agent home", glyph(AccountMenuTags.BUTTON, 32.dp), glyph(AgentHomeTags.SETTINGS, 24.dp), mark.left, dot.right)
+        val status = first(AgentHomeTags.ROW_STATUS)
+        assertOnRowContent("agent home", glyph(AccountMenuTags.BUTTON, 32.dp), glyph(AgentHomeTags.SETTINGS, 24.dp), mark.left, status.right)
         assertDp("agent home: search sits 48 before settings", glyph(AgentHomeTags.SETTINGS, 24.dp).right - 48.dp, glyph(AgentHomeTags.SEARCH, 24.dp).right)
         assertRestsBelowFeather("agent home")
         shot("agent-home")
@@ -314,9 +309,9 @@ abstract class FoldableLayoutTest(
             agent = AgentInfo("a1", "w1", null, "Fix the login redirect", "idle", null, null, 1_755_300_000_000, 1_755_400_000_000, 0, 2),
             mode = Mode("claude", "anthropic/opus-5", "high", null, "auto"),
         )
-        show { ConversationScreen(state, null, ConversationScreenActions()) }
+        show { ConversationScreen(state, ConversationScreenActions()) }
         val text = first(MessageTags.AGENT)
-        assertOnKeylines("agent chat", glyph(ConversationScreenTags.BACK, 24.dp), glyph(ConversationScreenTags.MORE, 24.dp), text)
+        assertOnKeylines("agent chat", glyph(ConversationScreenTags.BACK, 24.dp), glyph(ConversationScreenTags.COMPOSE, 24.dp), text)
         // The composer is the column's, 12 in, as on a phone.
         val composer = rule.node(ConversationComposerTags.COMPOSER).bounds
         assertDp("the composer is the column", window - (keyline - ContentTokens.inset) * 2, composer.width)
@@ -356,7 +351,7 @@ abstract class FoldableLayoutTest(
             )
         }
         val text = first(MessageTags.AGENT)
-        assertOnKeylines("legacy chat", glyph(HeaderTags.LEFT, 24.dp), glyph(ChatScreenTags.MORE, 24.dp), text)
+        assertOnKeylines("legacy chat", glyph(HeaderTags.LEFT, 24.dp), glyph(ChatScreenTags.COMPOSE, 24.dp), text)
         // The composer's panel is the column's, 8 in, as on a phone.
         val panel = rule.node(ComposerTags.PANEL).bounds
         assertDp("the composer starts 8 inside the column", keyline - ContentTokens.inset + 8.dp, panel.left)
@@ -368,28 +363,20 @@ abstract class FoldableLayoutTest(
 
     @Test
     fun artifacts() {
-        val refs = listOf(
-            ArtifactRef("a1", 3, "markdown", "Release notes", true),
-            ArtifactRef("a2", 1, "html", "Dashboard", true),
-            ArtifactRef("a3", 2, "image", "Screenshots of the new onboarding flow on every size of phone", true),
+        val day = 86_400_000L
+        val now = System.currentTimeMillis()
+        val items = listOf(
+            ArtifactSummary("a1", "markdown", "Release notes", 3, null, createdAt = now, updatedAt = now),
+            ArtifactSummary("a2", "html", "Dashboard", 1, null, createdAt = now - day, updatedAt = now - day),
+            ArtifactSummary("a3", "image", "Screenshots of the new onboarding flow on every size of phone", 2, null, createdAt = now - 3 * day, updatedAt = now - 3 * day),
         )
-        show { ArtifactsScreen(ArtifactListState(refs, null, loaded = true), {}, {}, {}, {}) }
-        // The row's tag shares its node with its click, so its bounds are the column's; the title is 16 in.
+        show { ArtifactsScreen(ArtifactCatalogFeed.State(items, loaded = true), {}, {}) }
+        // The cards stand on the column's keyline; the title is a card's 16, a tile and its 12 further in.
         val row = first(ArtifactsTags.ROW)
-        val title = DpRect(row.left + ContentTokens.inset, row.top, row.right - ContentTokens.inset, row.bottom)
-        assertOnKeylines("artifacts", glyph(ConversationScreenTags.BACK, 24.dp), null, title)
+        val card = DpRect(row.left + ContentTokens.inset, row.top, row.right - ContentTokens.inset, row.bottom)
+        assertOnKeylines("artifacts", glyph(ConversationScreenTags.BACK, 24.dp), null, card)
         assertRestsBelowFeather("artifacts", held = true)
         shot("artifacts")
-    }
-
-    @Test
-    fun surface() {
-        show {
-            SurfaceScreen("Groceries", PlaceRead.Ready(SurfaceBody.Todos(listOf(Todo("t1", "Eggs", false), Todo("t2", "Milk", true)))), {}, {}, {})
-        }
-        assertOnKeylines("surface", glyph(ConversationScreenTags.BACK, 24.dp), null, first(AgentPlacesTags.TODO))
-        assertRestsBelowFeather("surface", held = true)
-        shot("surface")
     }
 
     @Test

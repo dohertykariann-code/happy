@@ -1,6 +1,7 @@
 package com.slopus.happy.agent
 
 import com.slopus.happy.connection.ByteSource
+import com.slopus.happy.connection.RequestCategory
 import com.slopus.happy.connection.Transport
 import com.slopus.happy.connection.TransportResponse
 import com.slopus.happy.connection.TransportStream
@@ -72,6 +73,8 @@ object Wire {
         tasks: List<JsonObject> = emptyList(), memberships: List<JsonObject> = emptyList(), cursor: String = "c0",
         surfaces: List<JsonObject>? = null, userSettings: List<JsonObject>? = null,
     ) = buildJsonObject {
+        put("health", buildJsonObject { put("ready", true); put("version", buildJsonObject { put("protocol", 30); put("daemon", "1.0") }) })
+        put("config", buildJsonObject { put("node", buildJsonObject { put("name", "Studio"); put("avatar", kotlinx.serialization.json.JsonNull) }) })
         put("projects", JsonArray(projects)); put("workspaces", JsonArray(workspaces)); put("bots", JsonArray(bots))
         put("tasks", JsonArray(tasks)); put("taskMemberships", JsonArray(memberships)); put("cursor", cursor)
         if (surfaces != null) put("surfaces", JsonArray(surfaces))
@@ -111,11 +114,12 @@ object Wire {
 class FakeAgent(var bootstrap: JsonObject = Wire.bootstrap(), var name: String = "Studio") : Transport {
     val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
     val streamCursors = java.util.concurrent.CopyOnWriteArrayList<String?>()
+    val streamReads = java.util.concurrent.atomic.AtomicInteger()
     var frames = Channel<String>(Channel.UNLIMITED)
     var revoked = false
     var resources = mutableMapOf<String, JsonObject>()
 
-    override suspend fun request(method: String, path: String, credential: String, body: ByteArray?, headers: Map<String, String>): TransportResponse {
+    override suspend fun request(method: String, path: String, credential: String, body: ByteArray?, headers: Map<String, String>, category: RequestCategory): TransportResponse {
         calls += "$method $path"
         if (revoked) return TransportResponse(401, body = "{\"code\":\"unauthorized\"}".toByteArray())
         fun ok(text: String) = TransportResponse(200, mapOf("content-type" to "application/json"), text.toByteArray())
@@ -134,6 +138,7 @@ class FakeAgent(var bootstrap: JsonObject = Wire.bootstrap(), var name: String =
         var headSent = false
         return TransportStream.open(object : ByteSource {
             override suspend fun read(): ByteArray {
+                streamReads.incrementAndGet()
                 if (!headSent) {
                     headSent = true
                     return "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n".toByteArray()

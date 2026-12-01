@@ -72,7 +72,7 @@ class PairingTest {
         val head = TailcatHttp.requestHead("POST", "/v0/x", 24781, "tok", "{}".toByteArray(), emptyMap()).toString(Charsets.UTF_8)
         assertEquals(
             "POST /v0/x HTTP/1.1\r\nHost: server.tailcat:24781\r\nAuthorization: Bearer tok\r\nConnection: close\r\n" +
-                "Accept: application/json\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n",
+                "Happy-Protocol: 35\r\nAccept: application/json\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n",
             head,
         )
         assertEquals(AgentConnectionException.Reason.InvalidResponse, reason { TailcatHttp.requestHead("GET", "/a b", 1, "t", null, emptyMap()) })
@@ -106,6 +106,23 @@ class PairingTest {
         val pairing = service(FakeDaemon(badDaemonMac = true))
         pairing.start("Pixel")
         assertEquals(AgentConnectionException.Reason.InvalidProof, try { pairing.confirm(); null } catch (e: AgentConnectionException) { e.reason })
+    }
+
+    @Test
+    fun anAgentWithPhonePairingOffSaysSo() = runBlocking {
+        fun refusing(status: Int, answer: String) = object : Transport by FakeDaemon() {
+            override suspend fun request(method: String, path: String, credential: String, body: ByteArray?, headers: Map<String, String>, category: RequestCategory) =
+                TransportResponse(status, mapOf("content-type" to "application/json"), answer.toByteArray())
+        }.let { daemon ->
+            PairingService(PairingLink.parse(link(), now), daemon, PairingCrypto(privateKey = ByteArray(32) { 1 }, nonce = ByteArray(32) { 4 }), now = { now })
+        }
+        suspend fun reason(service: PairingService) = try { service.start("Pixel"); null } catch (e: AgentConnectionException) { e.reason }
+        // The daemon's mobile connector is disabled; an older daemon has no route at all.
+        assertEquals(AgentConnectionException.Reason.Disabled, reason(refusing(409, """{"error":"Phone pairing is off","code":"unsupported"}""")))
+        assertEquals(AgentConnectionException.Reason.Disabled, reason(refusing(404, """{"error":"Not found","code":"not_found"}""")))
+        // Any other refusal stays what it was.
+        assertEquals(AgentConnectionException.Reason.InvalidResponse, reason(refusing(500, """{"error":"Boom","code":"internal"}""")))
+        assertEquals("Phone pairing is turned off on this agent.", AgentConnectionException.Reason.Disabled.message)
     }
 
     @Test

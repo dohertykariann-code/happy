@@ -3,18 +3,21 @@ import HappyCore
 import HappyLayout
 import UIKit
 
-/// Home's left bar item, alone there on both homes: the active account's
-/// picture and name on one line, and a chevron. A tap opens the native
-/// menu: every account and agent connection (the active one ticked; another
-/// switches to it), then Add (`AccountAdding`) and Manage Accounts. Adding
-/// or a failed switch leaves the active account as it was.
+/// Home's left bar item, after ☰ on a phone's agent home and alone there
+/// otherwise: the active account's picture and name on one line, and a
+/// chevron. A tap opens the native menu: every account and agent
+/// connection (the active one ticked; another switches to it), then
+/// Connect (`AccountAdding.connect`: Happy Cloud or Local Happy). Adding or
+/// a failed switch leaves the active account as it was.
 ///
 /// Every kind of account is one row in the menu: a legacy account, one made
 /// for a computer and an agent connection differ only in their name and
 /// picture, and to VoiceOver in their kind (Happy CLI or Happy Agent). Each picture is the account's own or its placeholder
 /// (`ProfilePictures`), drawn as the same round bitmap at the same size
-/// and scale; none has a subtitle. UIKit lays a symbol and a bitmap, or a
-/// row with a subtitle and one without, out differently.
+/// and scale. UIKit lays a symbol and a bitmap, or a row with a subtitle
+/// and one without, out differently, so only rows that would read alike
+/// have one: connections to the same server as different members say
+/// which member (`members`).
 @MainActor
 final class AccountSwitcher: NSObject {
     private let context: AppContext
@@ -27,6 +30,11 @@ final class AccountSwitcher: NSObject {
     var loadedPictureIDs: Set<String> { Set(images.keys) }
     private var imageKeys: [String: String] = [:]
     private var jobs: [String: Task<Void, Never>] = [:]
+    /// Who each connection signs in as, by its email (else its name) from
+    /// `GET /v0/profile`, for connections to a server another one here is
+    /// on too: the rows' subtitles, which tell them apart.
+    private var members: [String: String] = [:]
+    private var memberJobs: [String: Task<Void, Never>] = [:]
     private var switching = false
 
     /// The account's link as its headers show it (`LinkIndicator`, so
@@ -43,18 +51,21 @@ final class AccountSwitcher: NSObject {
     /// The last change VoiceOver was told of, and the one on its way.
     private var announced: LinkState = .online
     private var announcement: DispatchWorkItem?
+    private lazy var menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in done(self?.menuElements() ?? []) }])
 
     init(context: AppContext, controller: UIViewController) {
         self.context = context
         self.controller = controller
         item = UIBarButtonItem(customView: button)
-        // It draws its own glass, which follows its width as the name and
-        // the link's status trade places; the bar's would jump.
-        item.hidesSharedBackground = true
+        // Its glass is the bar's own (the item's shared background), which
+        // the bar morphs into Back as a chat is pushed and out of it as the
+        // chat goes. Glass of its own, with the bar's hidden, went through
+        // that morph as a hard-edged rectangle. The bar is laid out inside
+        // `setStatus`'s animation, so its glass follows the width.
         super.init()
         button.accessibilityIdentifier = "account-switcher"
         button.showsMenuAsPrimaryAction = true
-        button.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in done(self?.menuElements() ?? []) }])
+        button.menu = menu
         observation = context.account.observeAccounts { [weak self] _ in self?.show() }
         show()
     }
@@ -62,6 +73,15 @@ final class AccountSwitcher: NSObject {
     /// The item the screen puts in its bar. One item throughout, so a
     /// screen places it once and it keeps itself up to date.
     var barItem: UIBarButtonItem { item }
+
+    /// The face itself, for a place outside a bar (the drawer's header).
+    var view: UIButton { button }
+
+    /// The widest the face may grow outside a bar.
+    var maximumWidth: CGFloat {
+        get { button.maximumWidth }
+        set { button.maximumWidth = newValue }
+    }
 
     private func name(_ account: AccountSummary) -> String {
         if account.isAgentConnection, let connection = context.account.agentConnections.accounts.first(where: { $0.id == account.id }) {
@@ -83,6 +103,7 @@ final class AccountSwitcher: NSObject {
     private func show() {
         let accounts = context.account.accounts
         accounts.forEach(loadImage)
+        loadMembers()
         guard let active = current(in: accounts) else { return }
         button.title = name(active)
         button.picture = images[active.id] ?? Self.fallback(active)
@@ -94,14 +115,12 @@ final class AccountSwitcher: NSObject {
     }
 
     /// The status first while it stands in the name's place: "Connecting…,
-    /// Steve". A computer that did not answer says so in home's list, and
-    /// the name stands, but VoiceOver hears "offline" after it.
+    /// Steve".
     private func describe() {
         guard let active = current(in: context.account.accounts) else { return }
         button.accessibilityLabel = Strings.AccountSwitcher.switcher
         let status = Strings.HeaderStatus.title(link)
-        let after = link == .offline ? Strings.HeaderStatus.text(.offline) : nil
-        button.accessibilityValue = [status, name(active), after].compactMap { $0 }.joined(separator: ", ")
+        button.accessibilityValue = [status, name(active)].compactMap { $0 }.joined(separator: ", ")
     }
 
     /// Says the change aloud once it has stood half a second, and only
@@ -120,7 +139,7 @@ final class AccountSwitcher: NSObject {
     }
 
     /// What VoiceOver hears for a change: the status, or that the account
-    /// is online again. Offline is said by the notice that explains it.
+    /// is online again.
     static func announcement(for link: LinkState) -> String? {
         if let title = Strings.HeaderStatus.title(link) { return title }
         guard link == .online else { return nil }
@@ -133,6 +152,7 @@ final class AccountSwitcher: NSObject {
         button.maximumWidth = AccountSwitcherLayout.availableWidth(
             barWidth: navigation.navigationBar.bounds.width,
             safeArea: LayoutInsets(navigation.navigationBar.safeAreaInsets),
+            leadingItems: (controller.navigationItem.leftBarButtonItems ?? []).filter { $0 !== item }.count,
             trailingItems: controller.navigationItem.rightBarButtonItems?.count ?? 0
         )
     }
@@ -162,6 +182,29 @@ final class AccountSwitcher: NSObject {
         }
     }
 
+    /// The connections that share a server with another one here.
+    private var sharingServer: Set<String> {
+        let connections = context.account.agentConnections.accounts
+        let servers = Dictionary(grouping: connections.filter { $0.server != nil }, by: \.server)
+        return Set(servers.values.filter { $0.count > 1 }.flatMap { $0.map(\.id) })
+    }
+
+    /// Asks each server that more than one connection here is on who the
+    /// connection is there, once it answers.
+    private func loadMembers() {
+        let connections = context.account.agentConnections
+        for id in sharingServer where members[id] == nil && memberJobs[id] == nil {
+            guard let client = connections.agentClient(for: id) else { continue }
+            memberJobs[id] = Task { [weak self] in
+                let profile = try? await client.profile()
+                guard let self else { return }
+                memberJobs[id] = nil
+                guard let label = [profile?.email, profile?.name].compactMap({ $0?.trimmingCharacters(in: .whitespaces) }).first(where: { !$0.isEmpty }) else { return }
+                members[id] = label
+            }
+        }
+    }
+
     private static func round(_ image: UIImage, side: CGFloat) -> UIImage {
         let size = CGSize(width: side, height: side)
         return UIGraphicsImageRenderer(size: size).image { _ in
@@ -176,33 +219,55 @@ final class AccountSwitcher: NSObject {
     func menuElements() -> [UIMenuElement] {
         let accounts = context.account.accounts
         let current = current(in: accounts)?.id
+        // Ones still unread are asked again, for the next time it opens.
+        loadMembers()
+        let shared = sharingServer
         let choices: [UIMenuElement] = accounts.map { account in
             let fullName = name(account)
             let action = UIAction(title: Self.menuTitle(fullName), image: images[account.id] ?? Self.fallback(account), state: account.id == current ? .on : .off) { [weak self] _ in
                 self?.choose(account, current: current)
             }
+            if shared.contains(account.id), let member = members[account.id] { action.subtitle = member }
             // The rows look alike, so VoiceOver says which kind each is.
-            action.accessibilityLabel = Strings.AccountKind.spoken(fullName, account.kindName)
+            action.accessibilityLabel = [Strings.AccountKind.spoken(fullName, account.kindName), action.subtitle].compactMap { $0 }.joined(separator: ", ")
             action.accessibilityIdentifier = "account-\(account.id)"
             return action
         }
-        let add = UIAction(title: Strings.AccountSwitcher.add, image: UIImage(systemName: "plus")) { [weak self] _ in
+        // Happy Cloud or Local Happy, asked every time (`AccountAdding.connect`).
+        let connect = UIAction(title: Strings.AccountSwitcher.connect, image: UIImage(systemName: "plus")) { [weak self] _ in
             guard let self, let controller else { return }
-            AccountAdding.begin(context: context, from: controller)
+            AccountAdding.connect(context: context, from: controller)
         }
-        add.accessibilityIdentifier = "account-add"
+        connect.accessibilityIdentifier = "account-connect"
+        // Whether or not Happy Cloud is offered: the switch hides the way
+        // in, never the way out.
+        let cloudSignOut = UIDeferredMenuElement.uncached { completion in
+            MainActor.assumeIsolated { completion(Self.cloudSignOut()) }
+        }
         return [
             UIMenu(options: .displayInline, children: choices),
-            UIMenu(options: .displayInline, children: [add]),
+            UIMenu(options: .displayInline, children: [connect, cloudSignOut]),
         ]
     }
 
+    /// "Sign Out of Happy Cloud", only while the account's session is held.
+    /// It ends the session (revoked at the API), and the servers stay.
+    static func cloudSignOut() -> [UIMenuElement] {
+        guard CloudScreens.account?.isLive() == true else { return [] }
+        let signOut = UIAction(title: Strings.HappyCloud.signOut, image: UIImage(systemName: "rectangle.portrait.and.arrow.right")) { _ in
+            CloudScreens.account = nil
+        }
+        signOut.accessibilityIdentifier = "account-cloud-sign-out"
+        return [signOut]
+    }
+
     /// UIKit's compact menu reserves a fixed lane for the check and picture.
-    /// UIAction offers no line-count setting, so fit its title on one line.
+    /// UIKit wraps long titles, so allow room for roughly two lines before
+    /// truncating the name.
     private static func menuTitle(_ name: String) -> String {
         let font = UIFont.preferredFont(forTextStyle: .body)
         func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
-        let limit: CGFloat = 140
+        let limit: CGFloat = 300
         guard width(name) > limit else { return name }
         var title = name
         while !title.isEmpty, width(title + "…") > limit { title.removeLast() }
@@ -232,9 +297,8 @@ final class AccountSwitcher: NSObject {
 /// the picture, the name or the link's status in its place, and the
 /// chevron. The name and the status are each in a lane of their own, as
 /// wide as the button, so one can slide and fade over the other while
-/// their frames stay the layout's.
+/// their frames stay the layout's. Its glass is the bar's, round it.
 final class AccountSwitcherButton: UIButton {
-    private let glass = GlassCapsuleView(interactive: true, tinted: false)
     private let pictureView = UIImageView()
     private let titleLane = UIView()
     private let titleText = StyledLabel(style: TextStyles.headerTitle, color: Palette.headerTint, lines: 1)
@@ -289,8 +353,6 @@ final class AccountSwitcherButton: UIButton {
         statusText.accessibilityIdentifier = "home-link-status"
         statusLane.alpha = 0
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        glass.accessibilityIdentifier = "account-switcher-glass"
-        addSubview(glass)
         titleLane.addSubview(titleText)
         statusLane.addSubview(spinner)
         wordsLane.addSubview(statusText)
@@ -320,7 +382,6 @@ final class AccountSwitcherButton: UIButton {
     override func layoutSubviews() {
         super.layoutSubviews()
         let layout = measured(maxWidth: bounds.width)
-        glass.frame = layout.glass
         pictureView.setLayoutFrame(layout.picture)
         // The lanes are the button's bounds, placed by bounds and centre so
         // a slide's transform leaves their frames alone.

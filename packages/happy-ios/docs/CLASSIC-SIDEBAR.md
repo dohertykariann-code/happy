@@ -20,8 +20,10 @@ affected by them (API.md, Spaces). Sections have no titles: each is its
 own card, parted from the one before by a separator row. Nothing folds:
 every nested row is shown, and no row has a chevron.
 
-1. **Artifacts**, pinned, then the person's **joined Surfaces** in their
-   member `orderKey` order.
+1. **Activity** and **Artifacts**, then a Happy Cloud server's Plugins
+   and Pipelines, then the person's **joined chats and vaults** in their
+   member `orderKey` order while `SurfaceKinds.chatsAndVaultsEnabled` is
+   on. Documents, todo lists and calendars are artifacts, under Artifacts.
 2. **Bots**, in catalog order. Hidden bots (`happy-desktop.bot.<id>`) are
    left out, and muted ones draw quiet. Each bot's active subtasks nest
    under it.
@@ -67,7 +69,7 @@ inside another screen's scroll. UltraList is not a scroll view, so
 the bar's soft edge and the indicator follow `SidebarList.edge`, a scroll
 view holding the list that moves with it.
 
-What the computer last refused ("The computer did not answer.") is the
+What the computer last refused, or a pairing to redo, is the
 list's first row (`SidebarList.notice`), never a card over it: it slides
 down from above with the rows it pushes and rises back into the bar as it
 goes, and read further down, the rows on screen stay where they are.
@@ -78,8 +80,30 @@ UIKit lays home out with its toolbar on its way, and no layout follows the
 toolbar's return; read then, the list used to end under the search field
 after any way back.
 
-A hold on a conversation's row shows its preview. There is no menu and
-nothing moves: the phone doesn't reorder this list.
+A hold on a conversation's row shows its preview. There is no menu.
+
+Bots and tasks move as desktop moves them (`SidebarReorder`): for now a
+hold on one shows no preview but lifts the row out of the list at once,
+with the lift's tap (`SidebarList.holdCarries`; turned off, the hold shows
+the preview and the row lifts once the held finger moves), and the finger
+carries it among its own kind only, a bot among the bots and a task among the
+person's tasks, with its subtasks folded away until it is set down
+(`SidebarCarryLayout`; held near the list's top or bottom, the list
+scrolls). Set down, it is one `reorder` intent in the account's outbox,
+told to the computer by desktop's routes (`POST /v0/bots/:id/reorder` with
+`If-Match`, `POST /v0/tasks/:id/reorder`), as the row it now follows, nil
+for first. Every move is kept as its own and they replay in the order made
+(`IntentOverlay.moves`), so the row stands where it was put until the
+computer's own order arrives, and goes back if the computer refuses.
+
+A bot or task the person may archive (`Row.canArchive`) swipes toward its
+leading edge (`SidebarSwipeLayout`): the row slides inside its card over
+a red Archive, both clipped to the card. Let go past half the action, the
+row stands open on it, and a tap on it archives; past 55% of the card the
+action fills the row and letting go archives at once. As desktop's row
+menu, archiving doesn't ask: the row goes through the outbox's `archive`
+intent and comes back if the computer refuses. VoiceOver offers Archive as
+the row's custom action.
 
 ## Live updates
 
@@ -93,6 +117,10 @@ reorders all arrive this way.
 
 - `ClassicSidebarTests` (HappyCoreTests): the rows and their order, no
   titles and no folds.
+- `SidebarReorderTests` (HappyCoreTests): what moves and with what, the
+  move as the route's `afterId`, waiting moves replayed in order, and the
+  routes. `SidebarSwipeLayoutTests` and `SidebarCarryLayoutTests`
+  (HappyLayoutTests): the swipe's and the carry's frames.
   `SyncEngineTests` checks that the old Stem Cells setting leaves home
   classic and never reads the sidebar document.
 - `ClassicSidebarUITests` (HappyDirectUITests), against a throwaway daemon

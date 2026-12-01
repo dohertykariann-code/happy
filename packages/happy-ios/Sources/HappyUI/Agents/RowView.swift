@@ -170,8 +170,12 @@ final class RowView: UIView {
             seedling.isHidden = false
             seedling.seed = seed
         case .happy:
+            // The Chief of Staff's own picture, drawn as a picture is.
             picture.isHidden = false
-            picture.image = ClayIconImages.happy
+            picture.contentMode = .scaleAspectFill
+            picture.layer.cornerRadius = grouped ? GroupedSidebarMetrics.tileRadius : Metrics.pictureRadius
+            picture.layer.cornerCurve = .continuous
+            picture.image = ClayIconImages.chiefOfStaff
         case .clay(let slug):
             // Clay art stands as drawn: no frame, no rounding.
             picture.isHidden = false
@@ -210,11 +214,15 @@ final class RowView: UIView {
         case "bot": return (Palette.tileIndigo, Palette.tileIndigoFill)
         case "task": return (Palette.tileOrange, Palette.tileOrangeFill)
         case "artifacts": return (Palette.tilePurple, Palette.tilePurpleFill)
+        case "feed": return (Palette.tileRed, Palette.tileRedFill)
+        case "plugins": return (Palette.tileBlue, Palette.tileBlueFill)
+        case "pipelines": return (Palette.tileTeal, Palette.tileTealFill)
         case "surface":
             switch row.surfaceType {
             case "todo": return (Palette.tileGreen, Palette.tileGreenFill)
             case "calendar": return (Palette.tileRed, Palette.tileRedFill)
             case "system_monitor", "chat": return (Palette.tileTeal, Palette.tileTealFill)
+            case "vault": return (Palette.tileIndigo, Palette.tileIndigoFill)
             default: return (Palette.tileBlue, Palette.tileBlueFill)
             }
         default: return (Palette.tileBlue, Palette.tileBlueFill)
@@ -333,9 +341,15 @@ final class RowView: UIView {
         picture.frame = mark
         tile.frame = mark
         signal.frame = frames.corner.map(local) ?? .zero
-        label.frame = local(frames.label)
+        // The title's box is where its fade ends: when a status, counts or
+        // a width move it, the fade is there at once, never squeezed into
+        // place by a glide the list runs around it.
+        UIView.performWithoutAnimation {
+            label.frame = local(frames.label)
+            label.layoutIfNeeded()
+            field?.frame = label.frame
+        }
         lineChanges.frame = frames.lineChanges.map(local) ?? .zero
-        field?.frame = label.frame
         trailing.frame = frames.trailing.map(local) ?? .zero
         chevron.frame = frames.chevronGlyph.map(local) ?? .zero
         rule.frame = frames.rule.map(local) ?? .zero
@@ -353,7 +367,7 @@ final class RowView: UIView {
         var corners: CACornerMask = []
         if frames?.cell?.roundsTop == true { corners.formUnion([.layerMinXMinYCorner, .layerMaxXMinYCorner]) }
         if frames?.cell?.roundsBottom == true { corners.formUnion([.layerMinXMaxYCorner, .layerMaxXMaxYCorner]) }
-        fill.layer.cornerRadius = corners.isEmpty ? 0 : GroupedSidebarMetrics.radius
+        fill.layer.cornerRadius = GroupedSidebarMetrics.cornerRadius(height: frames?.box.height ?? 0, roundsTop: frames?.cell?.roundsTop == true, roundsBottom: frames?.cell?.roundsBottom == true)
         fill.layer.maskedCorners = corners
     }
 

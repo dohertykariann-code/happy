@@ -2,6 +2,7 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+import HappyWire
 
 /// Bytes counted where only the request and the answer are seen, as
 /// HTTP/1.1 would frame them: the request line, the headers and the body.
@@ -189,6 +190,11 @@ public final class MeteredStream: BrowserStream, @unchecked Sendable {
         await base.close()
         markClosed()
     }
+
+    public func abort() async {
+        await base.abort()
+        markClosed()
+    }
 }
 
 /// A transport that counts its own wire (flows, bytes, its tunnel) once
@@ -199,8 +205,8 @@ public protocol SelfMeteringTransport: AgentTransport {
 }
 
 /// A paired computer's transport, counted: every request's status and
-/// time on `tailcat`, or `media` for the media and file routes and
-/// uploads; the event stream as a stream; browser streams as flows on
+/// time on `tailcat`, or `media` for `.file` requests, the media and file
+/// routes and uploads; the event stream as a stream; browser streams as flows on
 /// `browser`. Bytes come from the transport under it when it counts its
 /// own (Tailcat does, at the flow), else from the bodies here.
 public struct MeteredAgentTransport: AgentTransport {
@@ -234,6 +240,9 @@ public struct MeteredAgentTransport: AgentTransport {
             let response = try await MetricsScope.$channel.withValue(channel) { try await call() }
             if countsBytes { metrics.received(HTTPFraming.responseHead(status: response.status, headers: response.headers) + response.body.count, on: channel) }
             metrics.request(channel, status: response.status, duration: ConnectionMetrics.uptime() - start)
+            // The computer answered but couldn't do it (a daemon draining
+            // for an update refuses every write 503): what went wrong too.
+            if response.status >= 500 { metrics.failed("\(channel.name): \(method) answered \(MeteredError.describe(response))") }
             return response
         } catch {
             if !(error is CancellationError) {
@@ -244,9 +253,20 @@ public struct MeteredAgentTransport: AgentTransport {
         }
     }
 
+    /// A `.file` request's bytes are media's, whatever its route.
+    static func channel(path: String, category: RequestCategory) -> ConnectionChannel {
+        category == .file ? .media : channel(path: path)
+    }
+
     public func request(method: String, path: String, credential: String, body: Data?, headers: [String: String]) async throws -> HTTP1Response {
         try await metered(Self.channel(path: path), method: method, path: path, headers: headers, body: body) {
             try await base.request(method: method, path: path, credential: credential, body: body, headers: headers)
+        }
+    }
+
+    public func request(method: String, path: String, credential: String, body: Data?, headers: [String: String], category: RequestCategory) async throws -> HTTP1Response {
+        try await metered(Self.channel(path: path, category: category), method: method, path: path, headers: headers, body: body) {
+            try await base.request(method: method, path: path, credential: credential, body: body, headers: headers, category: category)
         }
     }
 
@@ -259,6 +279,18 @@ public struct MeteredAgentTransport: AgentTransport {
     public func send(method: String, path: String, credential: String, body: Data, upload: Bool, sent: @escaping @Sendable (Int) -> Void) async throws -> HTTP1Response {
         try await metered(upload ? .media : Self.channel(path: path), method: method, path: path, headers: [:], body: body) {
             try await base.send(method: method, path: path, credential: credential, body: body, upload: upload, sent: sent)
+        }
+    }
+
+    public func send(method: String, path: String, credential: String, body: Data, category: RequestCategory, sent: @escaping @Sendable (Int) -> Void) async throws -> HTTP1Response {
+        try await metered(Self.channel(path: path, category: category), method: method, path: path, headers: [:], body: body) {
+            try await base.send(method: method, path: path, credential: credential, body: body, category: category, sent: sent)
+        }
+    }
+
+    public func send(method: String, path: String, credential: String, body: Data, headers: [String: String], category: RequestCategory, sent: @escaping @Sendable (Int) -> Void) async throws -> HTTP1Response {
+        try await metered(Self.channel(path: path, category: category), method: method, path: path, headers: headers, body: body) {
+            try await base.send(method: method, path: path, credential: credential, body: body, headers: headers, category: category, sent: sent)
         }
     }
 
@@ -309,7 +341,17 @@ public struct MeteredAgentTransport: AgentTransport {
         return countsBytes ? MeteredStream(stream, metrics: metrics, channel: .browser) : stream
     }
 
+    public func proxyTunnel(_ path: String, credential: String) async throws -> any BrowserStream {
+        let stream = try await MetricsScope.$channel.withValue(.browser) { try await base.proxyTunnel(path, credential: credential) }
+        return countsBytes ? MeteredStream(stream, metrics: metrics, channel: .browser) : stream
+    }
+
+    public func bearer(_ credential: String) async throws -> String { try await base.bearer(credential) }
+
     public func reset() async { await base.reset() }
+    public func reset(_ category: RequestCategory) async { await base.reset(category) }
+    public func resumed() async { await base.resumed() }
+    public func warm(_ count: Int) async { await base.warm(count) }
     public func close() async { await base.close() }
 }
 
@@ -323,5 +365,13 @@ enum MeteredError {
         // An enum case is short and says it; anything long may carry data.
         guard text.count <= 60, !text.contains("://"), !text.lowercased().contains("bearer") else { return type }
         return text.hasPrefix(type) ? text : "\(type).\(text)"
+    }
+
+    /// An answer's status and the API's error code, `503 (draining)`; a
+    /// code that isn't a short identifier is left out.
+    static func describe(_ response: HTTP1Response) -> String {
+        let code = (try? JSONValue.decode(response.body))?["code"]?.stringValue
+        guard let code, (1...40).contains(code.count), code.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) else { return "\(response.status)" }
+        return "\(response.status) (\(code))"
     }
 }

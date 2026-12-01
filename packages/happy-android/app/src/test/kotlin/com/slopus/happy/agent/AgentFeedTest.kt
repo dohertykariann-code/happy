@@ -1,5 +1,7 @@
 package com.slopus.happy.agent
 
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -73,6 +75,26 @@ class AgentFeedTest {
         assertEquals(2, rows.getValue("aw1").depth)
         assertEquals("as1", rows.getValue("as2").parentId)
         assertEquals(listOf("rig" to 0, "fix-login" to 1), feed.rows.filterIsInstance<AgentFeedRow.Folder>().map { it.name to it.depth })
+    }
+
+    @Test
+    fun aConnectionWithPluginsListsThemUnderArtifacts() {
+        val places = { plugins: Boolean -> AgentFeed.derive(catalog(sample), plugins = plugins).rows.map { it.key }.take(3) }
+        assertEquals(listOf("section-places", "artifacts", "plugins"), places(true))
+        assertEquals(listOf("section-places", "artifacts", "section-bots"), places(false))
+    }
+
+    @Test
+    fun thePlacesComeInTheDrawersOrder() {
+        val keys = AgentFeed.derive(catalog(sample), feedUnread = 2, plugins = true, pipelines = true).rows.map { it.key }.take(5)
+        assertEquals(listOf("section-places", "feed", "artifacts", "plugins", "pipelines"), keys)
+    }
+
+    @Test
+    fun aServerWithPipelinesListsThemUnderPlugins() {
+        val places = { plugins: Boolean, pipelines: Boolean -> AgentFeed.derive(catalog(sample), plugins = plugins, pipelines = pipelines).rows.map { it.key }.take(4) }
+        assertEquals(listOf("section-places", "artifacts", "plugins", "pipelines"), places(true, true))
+        assertEquals(listOf("section-places", "artifacts", "pipelines", "section-bots"), places(false, true))
     }
 
     @Test
@@ -189,6 +211,33 @@ class AgentFeedTest {
         assertFalse(rows.getValue("ab1").happy)
         assertTrue(rows.getValue("ab2").happy)
         assertEquals("t1", rows.getValue("at1").seed)
+        // The Chief of Staff goes by the name the computer gives its bot (desktop ca4c303f), not one guessed.
+        assertEquals("Happy", feed.chiefOfStaffName())
+        assertEquals(null, AgentFeed.derive(catalog(Wire.bootstrap(bots = listOf(Wire.bot("b1", "Scout", Wire.agent("ab1")))))).chiefOfStaffName())
+    }
+
+    /** Desktop's bot attention (731c8bbc, 1dc8b566; iOS SidebarRows): hidden leaves the bot out, muted quiets it and its subtasks. */
+    @Test
+    fun aBotHiddenOnTheDesktopIsLeftOutAndAMutedOneIsQuiet() {
+        fun attention(bot: String, muted: Boolean = false, hidden: Boolean = false) = Wire.setting(
+            DesktopSettings.BOT_PREFIX + bot, buildJsonObject { put("muted", muted); put("hidden", hidden) }, "v1",
+        )
+        val feed = AgentFeed.derive(catalog(Wire.bootstrap(
+            bots = listOf(
+                Wire.bot("b1", "Loud", Wire.agent("ab1", status = "running", unread = true, question = true)),
+                Wire.bot("b2", "Quiet", Wire.agent("ab2", status = "running", unread = true, question = true, wait = true,
+                    subtasks = listOf(Wire.agent("as2", title = "Sub", status = "running", unread = true, subtask = true, parent = "ab2"))), orderKey = "2"),
+                Wire.bot("b3", "Hidden", Wire.agent("ab3"), orderKey = "3"),
+            ),
+            userSettings = listOf(attention("b2", muted = true), attention("b3", hidden = true)),
+        )))
+        val rows = feed.conversations.associateBy { it.agentId }
+        assertEquals(setOf("ab1", "ab2", "as2"), rows.keys)
+        assertTrue(rows.getValue("ab1").unread && rows.getValue("ab1").blocked)
+        for (quiet in listOf("ab2", "as2")) {
+            val row = rows.getValue(quiet)
+            assertFalse(quiet, row.working || row.unread || row.blocked || row.waiting)
+        }
     }
 
     @Test
@@ -272,28 +321,22 @@ class AgentFeedTest {
         assertFalse(AgentFeed.derive(AgentCatalog()).loaded)
         val empty = AgentFeed.derive(catalog(Wire.bootstrap()))
         assertTrue(empty.loaded)
-        // Artifacts is always there, as on desktop; nothing else is.
+        // The fixed Places rows remain even before anything is created.
         assertEquals(listOf("section-places", "artifacts"), empty.rows.map { it.key })
     }
 
+    /** Desktop c17b54ce: the first group is Activity and Artifacts; a Surface the person joined is no row. */
     @Test
-    fun theSurfacesThePersonJoinedFollowArtifactsInTheirOrder() {
+    fun theSurfacesThePersonJoinedAreNoRows() {
         val bootstrap = Wire.bootstrap(
             surfaces = listOf(
-                Wire.surface("s1", "Groceries", "todo", mapOf("u2" to "0", Wire.USER to "3")),
-                Wire.surface("s2", "Launch plan", "document", mapOf(Wire.USER to "1")),
-                Wire.surface("s3", "Week", "calendar", mapOf(Wire.USER to "2")),
-                Wire.surface("s4", "Not mine", "todo", mapOf("u2" to "1")),
-                Wire.surface("s5", "Old", "todo", archived = true),
+                Wire.surface("s1", "Ops", "system_monitor", mapOf(Wire.USER to "1")),
+                Wire.surface("s2", "Company Drive", "vault", mapOf(Wire.USER to "2")),
             ),
             bots = listOf(Wire.bot("b1", "Happy", Wire.agent("ab1"))),
         )
-        val rows = AgentFeed.derive(catalog(bootstrap)).rows
-        assertEquals(
-            listOf("section-places", "artifacts", "surface-s2", "surface-s3", "surface-s1", "section-bots", "agent-ab1"),
-            rows.map { it.key },
-        )
-        assertEquals(AgentFeedRow.Surface("s3", "Week", "calendar"), rows[3])
+        val feed = AgentFeed.derive(catalog(bootstrap))
+        assertEquals(listOf("section-places", "artifacts", "section-bots", "agent-ab1"), feed.rows.map { it.key })
     }
 
     @Test

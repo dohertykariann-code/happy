@@ -74,9 +74,46 @@ public struct DesktopSnapshot: Codable, Equatable, Sendable {
         /// A task's: the team member it belongs to, who made it; nil on a
         /// standalone computer, for a bot, or when nobody was identified.
         public var ownerUserId: String?
+        /// A Happy Cloud bot's `kind` (`BotKind`), and whether the reader
+        /// may change its name, picture and instructions; nil elsewhere.
+        public var kind: String?
+        public var editable: Bool?
+
+        public init(id: String, name: String? = nil, status: String? = nil, systemKey: String? = nil, agent: AgentWire.Agent? = nil, avatar: AgentWire.Avatar? = nil,
+                    canArchive: Bool? = nil, ownerUserId: String? = nil, kind: String? = nil, editable: Bool? = nil) {
+            self.id = id
+            self.name = name
+            self.status = status
+            self.systemKey = systemKey
+            self.agent = agent
+            self.avatar = avatar
+            self.canArchive = canArchive
+            self.ownerUserId = ownerUserId
+            self.kind = kind
+            self.editable = editable
+        }
+
+        enum CodingKeys: String, CodingKey { case id, name, status, systemKey, agent, avatar, canArchive, ownerUserId, kind, editable }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(String.self, forKey: .id)
+            name = try container.decodeIfPresent(String.self, forKey: .name)
+            status = try container.decodeIfPresent(String.self, forKey: .status)
+            systemKey = try container.decodeIfPresent(String.self, forKey: .systemKey)
+            agent = try container.decodeIfPresent(AgentWire.Agent.self, forKey: .agent)
+            avatar = try container.decodeIfPresent(AgentWire.Avatar.self, forKey: .avatar)
+            canArchive = try container.decodeIfPresent(Bool.self, forKey: .canArchive)
+            ownerUserId = try container.decodeIfPresent(String.self, forKey: .ownerUserId)
+            // Ones it can't read are none, never a lost bootstrap.
+            kind = (try? container.decodeIfPresent(String.self, forKey: .kind)) ?? nil
+            editable = (try? container.decodeIfPresent(Bool.self, forKey: .editable)) ?? nil
+        }
     }
     public struct Membership: Codable, Equatable, Sendable {
         public var taskId: String
+        /// Where it stands in the person's own list (`HomeEvent`).
+        public var orderKey: String?
     }
     /// The person signed in: their team user (nil outside a team) and
     /// their picture's ThumbHash.
@@ -108,6 +145,45 @@ public struct DesktopSnapshot: Codable, Equatable, Sendable {
         public var type: String
         public var members: [Member]
         public var chatAgentId: String?
+        /// Its picture's ThumbHash, read at `/v0/surfaces/<id>/image`; nil
+        /// while it has none.
+        public var image: AgentWire.Avatar?
+        /// A vault's, on a Happy Cloud server (`VaultAccess`).
+        public var access: String?
+        public var policyVault: Bool?
+        /// What one kept for an artifact, bot or task points at; nil for
+        /// any other Surface.
+        public var target: Target?
+
+        /// A reference Surface's target (`surfaceSchema`'s `target`): the
+        /// artifact, bot or task, and whether the reader can see it.
+        public struct Target: Codable, Equatable, Sendable {
+            public var type: String
+            /// `available`, else why the reader can't see it.
+            public var state: String?
+            public var artifactId: String?
+            public var botId: String?
+            public var taskId: String?
+            public var name: String?
+
+            public var available: Bool { state == "available" }
+        }
+
+        enum CodingKeys: String, CodingKey { case id, name, type, members, chatAgentId, image, access, policyVault, target }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(String.self, forKey: .id)
+            name = try container.decode(String.self, forKey: .name)
+            type = try container.decode(String.self, forKey: .type)
+            members = try container.decode([Member].self, forKey: .members)
+            chatAgentId = try container.decodeIfPresent(String.self, forKey: .chatAgentId)
+            // A picture it can't read is none, never a lost bootstrap.
+            image = try? container.decodeIfPresent(AgentWire.Avatar.self, forKey: .image)
+            access = try? container.decodeIfPresent(String.self, forKey: .access)
+            policyVault = try? container.decodeIfPresent(Bool.self, forKey: .policyVault)
+            target = try? container.decodeIfPresent(Target.self, forKey: .target)
+        }
     }
 
     public var projects: [Project]
@@ -118,7 +194,32 @@ public struct DesktopSnapshot: Codable, Equatable, Sendable {
     public var surfaces: [Surface]?
     public var profile: Profile?
     public var userSettings: [UserSetting]?
+    /// How many Feed entries the person has not looked at; nil from a
+    /// daemon without the Feed, and for a guest.
+    public var feedUnread: Int?
+    /// The most recently archived agents of the projects and workspaces
+    /// listed, which the Feed names as actors; one it can't read is left out.
+    public var archivedAgents: [AgentWire.Agent]?
     public var cursor: String
+
+    enum CodingKeys: String, CodingKey {
+        case projects, workspaces, bots, tasks, taskMemberships, surfaces, profile, userSettings, feedUnread, archivedAgents, cursor
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        projects = try container.decode([Project].self, forKey: .projects)
+        workspaces = try container.decode([Workspace].self, forKey: .workspaces)
+        bots = try container.decodeIfPresent([Owner].self, forKey: .bots)
+        tasks = try container.decodeIfPresent([Owner].self, forKey: .tasks)
+        taskMemberships = try container.decodeIfPresent([Membership].self, forKey: .taskMemberships)
+        surfaces = try container.decodeIfPresent([Surface].self, forKey: .surfaces)
+        profile = try container.decodeIfPresent(Profile.self, forKey: .profile)
+        userSettings = try container.decodeIfPresent([UserSetting].self, forKey: .userSettings)
+        feedUnread = try container.decodeIfPresent(Int.self, forKey: .feedUnread)
+        archivedAgents = (try? container.decodeIfPresent([Lossy<AgentWire.Agent>].self, forKey: .archivedAgents))?.compactMap(\.value)
+        cursor = try container.decode(String.self, forKey: .cursor)
+    }
 }
 
 public enum DesktopSettingKeys {

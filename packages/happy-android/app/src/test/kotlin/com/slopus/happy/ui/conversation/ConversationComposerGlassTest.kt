@@ -2,6 +2,9 @@ package com.slopus.happy.ui.conversation
 
 import android.provider.Settings
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.compositeOver
@@ -22,6 +25,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.slopus.happy.chat.markdown.parseMarkdown
 import com.slopus.happy.conversation.AgentInfo
@@ -68,7 +72,7 @@ class ConversationComposerGlassTest {
 
     private fun show(state: ConversationState, dark: Boolean = false, blur: Boolean? = null) {
         rule.setHappyContent(dark) {
-            CompositionLocalProvider(LocalGlassBlur provides blur) { ConversationScreen(state, null, ConversationScreenActions()) }
+            CompositionLocalProvider(LocalGlassBlur provides blur) { ConversationScreen(state, ConversationScreenActions()) }
         }
     }
 
@@ -83,9 +87,13 @@ class ConversationComposerGlassTest {
         rule.waitForIdle()
         val open = pillHeight()
         assertTrue("open card ~92, was $open", open.value in 88f..100f)
-        val label = rule.node(ConversationModeTags.MODEL).bounds
+        // The model chip, then the effort chip before send. Each chip pads its words 8 a side, so the
+        // effort's words stand as far from send's circle as from the model's words: 16.
+        val model = rule.node(ConversationModeTags.MODEL).bounds
+        val effort = rule.node(ConversationModeTags.EFFORT).bounds
         val primary = rule.node(ConversationComposerTags.PRIMARY).bounds
-        assertTrue("label just before send: $label $primary", label.right in (primary.left - 16.dp)..(primary.left + 8.dp))
+        assertEquals("model's words to effort's: $model $effort", 16f, (effort.left + 8.dp - (model.right - 8.dp)).value, 0.5f)
+        assertEquals("effort's words to send: $effort $primary", 16f, (primary.left - (effort.right - 8.dp)).value, 0.5f)
 
         // A long draft grows the card, up to its line cap.
         rule.node(ConversationComposerTags.INPUT).performTextInput((1..20).joinToString("\n") { "line $it" })
@@ -123,14 +131,42 @@ class ConversationComposerGlassTest {
         assertClear("a long draft")
     }
 
-    @Test fun `TalkBack reads model and effort as one button`() {
+    @Test fun `TalkBack reads the model and the effort as a button each`() {
         show(ConversationState(created = true, loaded = true, rows = rows, agent = agent, mode = mode, catalog = catalog))
         rule.node(ConversationComposerTags.INPUT).performSemanticsAction(SemanticsActions.RequestFocus)
         rule.waitForIdle()
-        rule.onAllNodes(hasContentDescription("Model Opus 5 1M, effort High")).assertCountEquals(1)
-        rule.onAllNodes(hasContentDescription("Model Opus 5 1M, effort High"))[0]
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
-            .assert(SemanticsMatcher.keyIsDefined(SemanticsActions.OnClick))
+        for (label in listOf("Model: Opus 5 1M", "Effort: High")) {
+            rule.onAllNodes(hasContentDescription(label)).assertCountEquals(1)
+            rule.onAllNodes(hasContentDescription(label))[0]
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+                .assert(SemanticsMatcher.keyIsDefined(SemanticsActions.OnClick))
+        }
+    }
+
+    @Test fun `a model name too long for the row is cut, and the effort keeps its width`() {
+        fun named(name: String) = ModeCatalog(
+            listOf(ModelChoice("claude", "Current CLI", "claude", "anthropic/opus-5", name, listOf("low", "medium", "high", "max"), "high", emptyList())),
+            mode,
+        )
+        var state by mutableStateOf(ConversationState(created = true, loaded = true, rows = rows, agent = agent, mode = mode, catalog = named("Opus 5 1M")))
+        rule.setHappyContent {
+            CompositionLocalProvider(LocalGlassBlur provides null) { ConversationScreen(state, ConversationScreenActions()) }
+        }
+        rule.node(ConversationComposerTags.INPUT).performSemanticsAction(SemanticsActions.RequestFocus)
+        rule.waitForIdle()
+        val short = rule.node(ConversationModeTags.EFFORT).bounds.width
+
+        // Claude Code's default, as the computer names it.
+        state = state.copy(catalog = named("Claude Code · Default (recommended)"))
+        rule.waitForIdle()
+        val more = rule.node(ConversationComposerTags.MORE).bounds
+        val model = rule.node(ConversationModeTags.MODEL).bounds
+        val effort = rule.node(ConversationModeTags.EFFORT).bounds
+        val primary = rule.node(ConversationComposerTags.PRIMARY).bounds
+        assertEquals("the effort as wide as beside a short name", short.value, effort.width.value, 0.5f)
+        assertTrue("effort just before send: $effort $primary", effort.right in (primary.left - 16.dp)..(primary.left + 8.dp))
+        assertTrue("the model cut before the effort: $model $effort", model.right <= effort.left + 0.5.dp)
+        assertTrue("and clear of +: $more $model", model.left >= more.right - 0.5.dp)
     }
 
     @Test fun `with Reduce Motion the pill opens at once`() {

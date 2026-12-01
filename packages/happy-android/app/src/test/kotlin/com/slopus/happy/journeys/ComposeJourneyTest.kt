@@ -4,7 +4,10 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.onNodeWithText
@@ -17,6 +20,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.slopus.happy.ui.HappyApp
 import com.slopus.happy.ui.PHONE
 import com.slopus.happy.model.NewSessionPage
+import com.slopus.happy.model.ComposeKind
 import com.slopus.happy.ui.bounds
 import com.slopus.happy.ui.chat.ChatScreenTags
 import com.slopus.happy.ui.chat.ComposeChatTags
@@ -24,18 +28,26 @@ import com.slopus.happy.ui.chat.MessageTags
 import com.slopus.happy.ui.chat.NewWorkTags
 import com.slopus.happy.ui.home.HomeDockTags
 import com.slopus.happy.ui.tablet.TabletShellTags
-import com.slopus.happy.ui.tablet.TabletSidebarTags
+import com.slopus.happy.ui.tablet.SidebarTags
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import com.slopus.happy.ui.chat.ComposerPickerTags
 import com.slopus.happy.ui.chat.ComposerTags
+import com.slopus.happy.ui.attachments.AttachmentStripTags
 import com.slopus.happy.ui.components.HeaderTags
+import com.slopus.happy.ui.components.PickerSheetTags
 import com.slopus.happy.ui.home.FlatRowTags
 import com.slopus.happy.ui.home.HomeServices
 import com.slopus.happy.ui.home.HomeTags
 import com.slopus.happy.ui.node
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -91,7 +103,7 @@ class ComposeJourneyTest {
     }
 
     @Test
-    fun theComputerIsAskedOnlyWithTwoAndTheFoldersFollowIt() {
+    fun theComputerIsAlwaysAskedWithItsStatusAndTheFoldersFollowIt() {
         journey.machine()
         journey.session("s0", updatedAt = 100, title = "Existing chat")
         val graph = journey.graph()
@@ -100,12 +112,15 @@ class ComposeJourneyTest {
         rule.setContent { HappyApp(graph) }
         rule.waitFor(FlatRowTags.ROW)
 
-        // One computer: only its folder, its most recent one, centred over the empty chat. No bot here.
+        // One computer: shown all the same, saying it answers (c9adf9162); its most recent folder. No Happy Agent: only a session to make, so no kind to choose.
         rule.node(HomeTags.COMPOSE).performClick()
         rule.waitFor(NewWorkTags.FOLDER)
-        rule.node(NewWorkTags.MACHINE).assertDoesNotExist()
+        rule.onNode(hasText("● Online") and hasAnyAncestor(hasTestTag(NewWorkTags.MACHINE_STATUS)), useUnmergedTree = true).assertExists()
+        rule.waitUntil(5_000) { newSession.options.value?.machinesSynced == true }
+        rule.node(NewWorkTags.KIND).assertDoesNotExist()
+        rule.node(NewWorkTags.NOTE).assertTextEquals(ApplicationProvider.getApplicationContext<android.content.Context>().getString(com.slopus.happy.R.string.compose_session_note))
         rule.waitUntil(5_000) { newSession.draft.value.selectedPath == "/h/repo" }
-        rule.node(NewWorkTags.FOLDER).assertContentDescriptionEquals("~/repo")
+        rule.node(NewWorkTags.FOLDER).assertContentDescriptionEquals("Project: ~/repo")
         rule.node(NewWorkTags.FOLDER).performClick()
         rule.waitFor(ComposeChatTags.FOLDER_MENU)
         rule.node(ComposeChatTags.CUSTOM_PATH).assertExists()
@@ -129,6 +144,69 @@ class ComposeJourneyTest {
         }
     }
 
+    /**
+     * The matrix's bug D: the empty chat's model chip listed Claude Code's
+     * defaults and wrote a pick nowhere the start reads, so a Happy Agent
+     * session started on the computer's default model. The chip is the
+     * draft's, from the computer's own catalog, and a pick is what spawns.
+     */
+    @Test
+    fun theModelPickedInTheEmptyChatIsTheOneTheSessionStartsOn() {
+        server.addMachine(
+            AGENT,
+            buildJsonObject {
+                put("host", "agentbox")
+                put("platform", "darwin")
+                put("happyCliVersion", "0.4.111")
+                put("happyHomeDir", "/h/.happy")
+                put("homeDir", "/h")
+                put("machineKind", "rig")
+                putJsonObject("capabilities") { put("newSession", true) }
+                putJsonObject("defaults") { put("providerId", "codex"); put("modelId", "gpt"); put("permissionMode", "auto") }
+                putJsonArray("models") {
+                    addJsonObject {
+                        put("code", "gpt"); put("value", "GPT-6.1 Sol"); put("providerId", "codex"); put("providerName", "Codex"); put("id", "gpt")
+                        putJsonArray("thinkingLevels") { add("low"); add("high") }
+                        put("defaultThinkingLevel", "high")
+                    }
+                    addJsonObject {
+                        put("code", "opus"); put("value", "Opus 5 1M"); put("providerId", "claude"); put("providerName", "Claude Code"); put("id", "opus")
+                        putJsonArray("thinkingLevels") { add("medium"); add("max") }
+                        put("defaultThinkingLevel", "medium")
+                    }
+                }
+                putJsonArray("operatingModes") { addJsonObject { put("code", "auto"); put("value", "Auto") } }
+            },
+        )
+        server.addSession("s0", updatedAt = 100, metadata = Journey.sessionMetadata("/h", "Existing chat", machineId = AGENT))
+        val spawns = journey.rpc(AGENT, "spawn-happy-session") {
+            server.addSession(NEW, updatedAt = 90_000, metadata = Journey.sessionMetadata("/h", "Fresh chat", machineId = AGENT))
+            buildJsonObject { put("type", "success"); put("sessionId", NEW) }
+        }
+        val graph = journey.graph()
+        journey.signIn(graph)
+        val newSession = HomeServices.of(graph).newSession(ApplicationProvider.getApplicationContext())
+        rule.setContent { HappyApp(graph) }
+        rule.waitFor(FlatRowTags.ROW)
+
+        rule.node(HomeTags.COMPOSE).performClick()
+        rule.waitFor(ComposeChatTags.TARGET)
+        // The computer's default, from its catalog.
+        rule.waitUntil(5_000) { rule.onAllNodes(hasTestTag(ComposerPickerTags.MODEL) and hasAnyDescendant(hasText("GPT-6.1 Sol")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        rule.node(ComposerPickerTags.MODEL).performClick()
+        rule.waitFor(PickerSheetTags.option("claude:opus"))
+        rule.onNodeWithText("Fable 5.1").assertDoesNotExist()
+        rule.node(PickerSheetTags.option("claude:opus")).performClick()
+        rule.waitUntil(5_000) { newSession.draft.value.modelMode == "claude:opus" }
+        rule.waitUntil(5_000) { rule.onAllNodes(hasTestTag(ComposerPickerTags.EFFORT) and hasAnyDescendant(hasText("Medium")), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+
+        rule.node(ComposerTags.INPUT).performTextInput("Which model are you?")
+        rule.node(ComposerTags.PRIMARY).performClick()
+        rule.waitUntil(15_000) { spawns.isNotEmpty() }
+        val spawn = spawns.single().toString()
+        assertTrue(spawn, "\"providerId\":\"claude\"" in spawn && "\"modelId\":\"opus\"" in spawn && "\"effort\":\"medium\"" in spawn)
+    }
+
     @Test
     @Config(qualifiers = "w1280dp-h800dp-xhdpi")
     fun onATabletNewSessionComposesInTheDetailPaneAndBecomesTheChatInPlace() {
@@ -141,24 +219,27 @@ class ComposeJourneyTest {
         val graph = journey.graph()
         journey.signIn(graph)
         rule.setContent { HappyApp(graph) }
-        rule.waitFor(TabletSidebarTags.NEW_SESSION)
+        rule.waitFor(SidebarTags.COMPOSE)
 
-        // The sidebar's New session: the empty chat, beside the sidebar, not the new-session screen.
-        rule.node(TabletSidebarTags.NEW_SESSION).performClick()
+        // The sidebar's New session: the empty chat as the main panel's root, not the new-session screen.
+        rule.node(SidebarTags.COMPOSE).performClick()
         rule.waitFor(ComposeChatTags.TARGET)
         rule.node(HomeDockTags.INPUT).assertDoesNotExist()
         val detail = rule.node(TabletShellTags.DETAIL).bounds
         val chat = rule.node(ChatScreenTags.SCREEN).bounds
         assertEquals(360f, detail.left.value, 0.5f)
         assertEquals(detail.left.value, chat.left.value, 0.5f)
-        // Pressed again, the empty chat already there stays.
-        rule.node(TabletSidebarTags.NEW_SESSION).performClick()
+        // Pressed again, an empty chat takes its place: still one.
+        rule.node(SidebarTags.COMPOSE).performClick()
         rule.waitForIdle()
         rule.onAllNodes(hasTestTag(ChatScreenTags.SCREEN), useUnmergedTree = true).assertCountEquals(1)
 
+        rule.node(ChatScreenTags.COMPOSE).assertDoesNotExist()
         rule.node(ComposerTags.INPUT).performTextInput("Tidy the docs")
         rule.node(ComposerTags.PRIMARY).performClick()
         rule.waitFor(MessageTags.USER, 15_000)
+        // The header's name and compose came with the send.
+        rule.waitFor(ChatScreenTags.COMPOSE)
         rule.waitUntilDoesNotExist(hasTestTag(ComposeChatTags.TARGET), 5_000)
         rule.onAllNodes(hasTestTag(ChatScreenTags.SCREEN), useUnmergedTree = true).assertCountEquals(1)
         assertEquals("/h/repo", spawns.single()["directory"]!!.jsonPrimitive.content)
@@ -169,7 +250,98 @@ class ComposeJourneyTest {
         }
     }
 
+    /**
+     * happy-ios 7d4ed9797: the started chat waits for its session's row; one
+     * seen and then gone is deleted, not an empty chat again.
+     */
+    @Test
+    fun aStartedChatWhoseSessionIsDeletedSaysSo() {
+        journey.machine()
+        journey.session("s0", updatedAt = 100, title = "Existing chat")
+        journey.rpc(Journey.MACHINE, "spawn-happy-session") { request ->
+            server.addSession(NEW, updatedAt = 90_000, metadata = Journey.sessionMetadata(request["directory"]!!.jsonPrimitive.content, "Fresh chat"))
+            buildJsonObject { put("type", "success"); put("sessionId", NEW) }
+        }
+        val graph = journey.graph()
+        journey.signIn(graph)
+        rule.setContent { HappyApp(graph) }
+        rule.waitFor(FlatRowTags.ROW)
+
+        rule.node(HomeTags.COMPOSE).performClick()
+        rule.waitFor(ComposeChatTags.TARGET)
+        rule.node(ComposerTags.INPUT).performTextInput("Tidy the docs")
+        rule.node(ComposerTags.PRIMARY).performClick()
+        rule.waitFor(MessageTags.USER, 15_000)
+
+        server.emitUpdate(buildJsonObject { put("t", "delete-session"); put("sid", NEW) })
+        rule.waitForText("Session has been deleted")
+        rule.node(ComposeChatTags.TARGET).assertDoesNotExist()
+    }
+
+    /**
+     * happy-ios 500c1c485, 7f6007fe0: on a computer whose Happy Agent makes
+     * tasks and bots the empty chat offers Session | Task, never Bot for now
+     * (Kirill); a task is made with `target: {kind: "task"}` alone and the
+     * text as its first message.
+     */
+    @Test
+    fun aHappyAgentComputerMakesTasksButNoBotsFromTheEmptyChat() {
+        server.addMachine(Journey.MACHINE, Journey.machineMetadata(), 1)
+        server.addMachine(AGENT, happyAgentMetadata(sibling = Journey.MACHINE), 1)
+        journey.session("s0", updatedAt = 100, title = "Existing chat")
+        val spawns = journey.rpc(AGENT, "spawn-happy-session") {
+            server.addSession(NEW, updatedAt = 90_000, metadata = Journey.sessionMetadata("/h/Tasks/release", "Release", machineId = AGENT))
+            buildJsonObject { put("type", "success"); put("sessionId", NEW) }
+        }
+        val graph = journey.graph()
+        journey.signIn(graph)
+        rule.setContent { HappyApp(graph) }
+        rule.waitFor(FlatRowTags.ROW)
+
+        rule.node(HomeTags.COMPOSE).performClick()
+        rule.waitFor(ComposeChatTags.TARGET)
+        // A task asks only the computer, and its composer what it should do.
+        rule.waitUntil(5_000) { rule.onAllNodes(hasTestTag(ComposeChatTags.kind(ComposeKind.Task)) and isEnabled(), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        rule.node(ComposeChatTags.kind(ComposeKind.Task)).performClick()
+        rule.waitForText("What should this task do?")
+        rule.node(NewWorkTags.FOLDER).assertDoesNotExist()
+        // A task is Happy Agent's: its first send takes pictures (20e20e0a8).
+        rule.node(AttachmentStripTags.ADD).assertExists()
+        // No Bot, so no bot's name either.
+        rule.node(ComposeChatTags.kind(ComposeKind.Bot)).assertDoesNotExist()
+        rule.node(ComposeChatTags.kind(ComposeKind.Session)).assertExists()
+        rule.node(NewWorkTags.NAME_FIELD).assertDoesNotExist()
+        rule.node(ComposerTags.INPUT).performTextInput("Own the releases")
+        rule.node(ComposerTags.PRIMARY).performClick()
+        rule.waitFor(MessageTags.USER, 15_000)
+        val spawn = spawns.single()
+        assertEquals("happy-agent-spawn", spawn["type"]!!.jsonPrimitive.content)
+        assertEquals(buildJsonObject { put("kind", "task") }, spawn["target"])
+        rule.waitUntil(10_000) { server.sentRecords(NEW).any { "Own the releases" in it.second.toString() } }
+    }
+
+    private fun happyAgentMetadata(sibling: String) = buildJsonObject {
+        put("host", "laptop")
+        put("platform", "darwin")
+        put("happyCliVersion", "1.2.3")
+        put("happyHomeDir", "/h/.happy")
+        put("homeDir", "/h")
+        put("machineKind", "rig")
+        put("siblingMachineId", sibling)
+        putJsonObject("capabilities") { put("newSession", true); put("bots", true); put("tasks", true) }
+        putJsonObject("defaults") { put("providerId", "codex"); put("modelId", "gpt"); put("permissionMode", "auto") }
+        putJsonArray("models") {
+            addJsonObject {
+                put("code", "gpt"); put("value", "GPT"); put("providerId", "codex"); put("id", "gpt")
+                putJsonArray("thinkingLevels") { add("high") }
+                put("defaultThinkingLevel", "high")
+            }
+        }
+        putJsonArray("operatingModes") { addJsonObject { put("code", "auto"); put("value", "Auto") } }
+    }
+
     private companion object {
         const val NEW = "s-new"
+        const val AGENT = "agent1"
     }
 }

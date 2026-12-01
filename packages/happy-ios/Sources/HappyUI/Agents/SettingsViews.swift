@@ -260,13 +260,16 @@ final class ProfileCarouselView: UIView, UIScrollViewDelegate {
 
 /// A row in a settings card: what it says and does.
 struct SettingsRow {
-    enum Tile { case orange, gray, blue, purple, green, red, teal, indigo, action }
+    enum Tile: Equatable { case orange, gray, blue, purple, green, red, teal, indigo, action, custom(ColorToken) }
     var id: String
     var title: String
     var icon: (glyph: String, tile: Tile)?
     /// An account's or connection's row: `image` round in the icon's
     /// place, an empty circle until it comes, never a glyph.
     var avatar = false
+    /// `image` drawn in a rounded square, a tile's shape, not round: a
+    /// plugin's mark.
+    var squareImage = false
     /// Its picture, drawn round in the icon's place; the icon is the
     /// fallback for one that hasn't come yet.
     var image: UIImage?
@@ -277,6 +280,12 @@ struct SettingsRow {
     var accessory: SettingsLayout.Accessory = .chevron
     /// A quieter line under the title (a path, an ID): the row is taller.
     var subtitle: String?
+    /// How many lines it wraps to, 0 for as many as it needs; one line is
+    /// cut in the middle, more at the end.
+    var subtitleLines = 1
+    /// A one-line subtitle cut at its end, not its middle: a status line
+    /// rather than a path.
+    var subtitleCutsTail = false
     /// Drawn where the value goes, instead of it, at its own size: line
     /// counts, a copy glyph, a spinner.
     var valueView: UIView?
@@ -290,6 +299,8 @@ struct SettingsRow {
     var toggled: ((Bool) -> Void)?
     /// The line under this row's card, said by the card's last row.
     var footer: String?
+    /// On a card's first row: the group's name over the card.
+    var header: String?
     /// A block of text the card's width (a secret key), in monospace.
     var isCode = false
     /// Quieter, for a row that can't be used here.
@@ -299,6 +310,15 @@ struct SettingsRow {
     /// What a hold on it offers (signing an account out), and VoiceOver's
     /// actions on it.
     var menu: [MenuItem] = []
+    /// Art that leads the row in place of the icon (Support's boba on its
+    /// tile), at a tile's size and place, held at the top while its title and line
+    /// wrap beside it at the person's text size and the row grows for
+    /// them. The page keeps the view, so it is the same one each time the
+    /// row is shown.
+    var art: UIView?
+    /// What VoiceOver reads for the row instead of its words, where they
+    /// read better as one sentence.
+    var spoken: String?
 
     struct MenuItem {
         var title: String
@@ -346,9 +366,22 @@ final class SettingsCardView: UIView {
 
     /// The cards' rows as the layout takes them, a code row measured at
     /// the page's `width`.
-    static func specs(_ cards: [[SettingsRow]], width: CGFloat) -> [[SettingsLayout.RowSpec]] {
+    static func specs(_ cards: [[SettingsRow]], width: CGFloat, traits: UITraitCollection = .current) -> [[SettingsLayout.RowSpec]] {
         cards.map { card in
             card.map { row in
+                if row.art != nil {
+                    let fonts = RowView.artFonts(traits)
+                    let words = SettingsLayout.artTextWidth(width)
+                    let line = row.subtitle.map { height($0, font: fonts.subtitle, width: words) } ?? 0
+                    return SettingsLayout.RowSpec(hasIcon: false, accessory: .chevron, art: SettingsLayout.ArtText(title: height(row.title, font: fonts.title, width: words), subtitle: line))
+                }
+                if row.subtitleLines != 1, let line = row.subtitle {
+                    var spec = spec(row)
+                    let font = RowView.subtitleFont
+                    let measured = height(line, font: font, width: SettingsLayout.titleWidth(spec, width: width))
+                    spec.subtitleHeight = row.subtitleLines == 0 ? measured : min(measured, ceil(CGFloat(row.subtitleLines) * font.lineHeight))
+                    return spec
+                }
                 guard row.isCode else { return spec(row) }
                 let text = height(row.title, font: RowView.codeFont, width: SettingsLayout.textWidth(width))
                 return SettingsLayout.RowSpec(hasIcon: false, accessory: .none, textHeight: text)
@@ -366,6 +399,11 @@ final class SettingsCardView: UIView {
     /// Each card's footer, its last row's, measured at the page's `width`.
     static func footers(_ cards: [[SettingsRow]], width: CGFloat) -> [CGFloat?] {
         cards.map { card in card.last?.footer.map { height($0, font: SettingsFooters.font, width: SettingsLayout.footerWidth(width)) } }
+    }
+
+    /// Each card's header, its first row's, as it is drawn: one line.
+    static func headers(_ cards: [[SettingsRow]]) -> [CGFloat?] {
+        cards.map { card in card.first?.header.map { _ in ceil(SettingsFooters.font.lineHeight) } }
     }
 
     private static func height(_ text: String, font: UIFont, width: CGFloat) -> CGFloat {
@@ -388,11 +426,23 @@ final class SettingsCardView: UIView {
         /// Made for the first row that has one.
         private var subtitle: UILabel?
         private var valueView: UIView?
+        /// An art row's art (`SettingsRow.art`).
+        private var art: UIView?
         /// Over the row while it has a pull-down (`SettingsRow.pullDown`).
         private var pullDownButton: MenuRowButton?
         private var row: SettingsRow?
         private lazy var menuInteraction = UIContextMenuInteraction(delegate: self)
         static let subtitleFont = Fonts.ui(.regular, size: 13)
+
+        /// An art row's words: a row's title and a quieter line under it at
+        /// the same size, at the person's text size (to 1.6×, as the call
+        /// sheet's are), since they wrap and the row grows to hold them.
+        static func artFonts(_ traits: UITraitCollection) -> (title: UIFont, subtitle: UIFont) {
+            func scaled(_ font: UIFont, _ style: UIFont.TextStyle) -> UIFont {
+                UIFontMetrics(forTextStyle: style).scaledFont(for: font, maximumPointSize: (font.pointSize * 1.6).rounded(), compatibleWith: traits)
+            }
+            return (scaled(titleFont, .body), scaled(titleFont, .body))
+        }
         /// A fold's chevron, turned down while what it folds is open.
         var chevronTurned = false {
             didSet { chevron.image = Glyphs.image(chevronTurned ? "chevron-down" : "chevron-right", size: 14) }
@@ -439,7 +489,7 @@ final class SettingsCardView: UIView {
                     // Its own picture, round, filling the square an icon
                     // would have had: the rows read as the accounts they are.
                     tile.backgroundColor = row.image == nil ? UIColor(Palette.settingsAddFill) : .clear
-                    tile.layer.cornerRadius = frame.height / 2
+                    tile.layer.cornerRadius = row.squareImage ? SettingsLayout.Metrics.tileRadius : frame.height / 2
                     // The picture over the thumbhash it had: dissolved in.
                     ImageFade.show(row.image, in: glyph, fade: previous?.id == row.id && previous?.image != nil)
                     glyph.contentMode = .scaleAspectFill
@@ -456,15 +506,28 @@ final class SettingsCardView: UIView {
                 }
             }
             live.animate(seed: frames.icon != nil && row.avatar ? row.liveSeed : nil)
+            if art !== row.art {
+                art?.removeFromSuperview()
+                art = row.art
+                if let art { addSubview(art) }
+            }
+            if let art, let frame = frames.art { art.frame = local(frame) }
+            let fonts = row.art == nil ? nil : Self.artFonts(traitCollection)
             title.text = row.title
-            title.font = row.isCode ? Self.codeFont : Self.titleFont
-            title.numberOfLines = row.isCode ? 0 : 1
+            title.font = fonts?.title ?? (row.isCode ? Self.codeFont : Self.titleFont)
+            title.numberOfLines = row.isCode || row.art != nil ? 0 : 1
             title.textColor = UIColor(row.destructive ? Palette.settingsDestructive : row.dimmed ? Palette.settingsSecondary : row.icon?.tile == .action ? Palette.textLink : Palette.settingsText)
             title.frame = local(frames.title)
             if let frame = frames.subtitle {
                 let label = subtitle ?? makeSubtitle()
                 label.isHidden = false
                 label.text = row.subtitle
+                // A destructive row's line is a refusal: said in red too.
+                label.textColor = UIColor(row.destructive ? Palette.settingsDestructive : Palette.settingsSecondary)
+                // An art row's line wraps, at the person's text size.
+                label.font = fonts?.subtitle ?? Self.subtitleFont
+                label.numberOfLines = fonts == nil ? row.subtitleLines : 0
+                label.lineBreakMode = fonts != nil ? .byWordWrapping : row.subtitleLines == 1 && !row.subtitleCutsTail ? .byTruncatingMiddle : .byTruncatingTail
                 label.frame = local(frame)
             } else {
                 subtitle?.isHidden = true
@@ -510,6 +573,8 @@ final class SettingsCardView: UIView {
                 toggle.frame = local(frame)
                 // Not under a finger: a layout mid-tap would undo the tap.
                 if toggle.isOn != row.isOn, !toggle.isTracking { toggle.setOn(row.isOn, animated: window != nil) }
+                // A dimmed switch nothing listens to can't be moved.
+                toggle.isEnabled = !(row.dimmed && row.toggled == nil)
             }
             separator.isHidden = frames.separator == nil
             if let frame = frames.separator { separator.frame = local(frame) }
@@ -520,7 +585,7 @@ final class SettingsCardView: UIView {
             // A pull-down's row is its button to VoiceOver.
             isAccessibilityElement = row.accessory != .toggle && row.pullDown == nil
             let shownValue = row.valueView == nil ? row.value : row.valueView?.accessibilityLabel
-            accessibilityLabel = [row.title, row.subtitle, shownValue].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+            accessibilityLabel = row.spoken ?? [row.title, row.subtitle, shownValue].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
             accessibilityHint = row.hint
             accessibilityTraits = row.accessory == .toggle ? [] : row.action != nil ? .button : row.dimmed ? .notEnabled : .staticText
             if row.menu.isEmpty {
@@ -563,6 +628,7 @@ final class SettingsCardView: UIView {
             case .teal: Palette.settingsTileTeal
             case .indigo: Palette.settingsTileIndigo
             case .action: Palette.textLink
+            case .custom(let color): color
             }
         }
 
@@ -590,17 +656,24 @@ final class SettingsCardView: UIView {
     }
 }
 
-/// The lines under settings' cards, each where the layout put it.
+/// The lines under settings' cards, each where the layout put it; or, as
+/// `headers`, the group names over them, in capitals as iOS writes them.
 final class SettingsFooters {
     static let font = Fonts.ui(.regular, size: 13)
     private weak var container: UIView?
     private var labels: [UILabel] = []
+    private let headers: Bool
 
-    init(in container: UIView) { self.container = container }
+    init(in container: UIView, headers: Bool = false) {
+        self.container = container
+        self.headers = headers
+    }
 
-    /// `texts` by card, at `layout`'s footer frames.
+    /// `texts` by card, at `layout`'s footer (or header) frames.
     func show(_ texts: [String?], layout: [SettingsLayout.Card]) {
-        let shown = zip(texts, layout).compactMap { text, card in text.flatMap { text in card.footer.map { (text, $0) } } }
+        let shown = zip(texts, layout).compactMap { text, card in
+            text.flatMap { text in (headers ? card.header : card.footer).map { (headers ? text.uppercased() : text, $0) } }
+        }
         while labels.count < shown.count {
             let label = UILabel()
             label.font = Self.font

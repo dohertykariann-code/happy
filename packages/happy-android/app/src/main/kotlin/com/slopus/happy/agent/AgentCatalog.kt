@@ -29,6 +29,8 @@ data class AgentCatalog(
     val surfaces: Map<String, JsonObject> = emptyMap(),
     /** The person this phone is paired for (`profile.userId`). */
     val userId: String? = null,
+    /** Their profile photo's ThumbHash, the bytes at `/v0/profile/photo`; null without one. */
+    val profilePhoto: String? = null,
     /**
      * The person's user settings by key, each the whole setting object as
      * the agent confirmed it (`key`, `value`, `updatedAt`, `version`); the
@@ -41,6 +43,8 @@ data class AgentCatalog(
     val cursor: String? = null,
     /** A snapshot has been read (or the cached one restored). */
     val loaded: Boolean = false,
+    /** Whether this daemon's bootstrap provides the person's user settings. */
+    val userSettingsSupported: Boolean = false,
 ) {
     /** A change to one setting made here: what it sets, its `mutationId`, and when the person made it. */
     @Serializable
@@ -87,6 +91,11 @@ data class AgentCatalog(
 
     fun agent(id: String): WireAgent? = agents[id]?.let(::decodeAgent)
 
+    /** The person's profile as read again: its photo. */
+    fun withProfile(profile: JsonObject): AgentCatalog = photoOf(profile).let { if (it == profilePhoto) this else copy(profilePhoto = it) }
+
+    private fun photoOf(profile: JsonObject?): String? = (profile?.get("photo") as? JsonObject)?.string("thumbhash")
+
     /** The whole snapshot from `GET /v0/bootstrap/desktop`, replacing what was here. */
     fun withBootstrap(bootstrap: WireDesktopBootstrap): AgentCatalog {
         val index = HashMap<String, JsonObject>()
@@ -102,14 +111,32 @@ data class AgentCatalog(
             agents = index,
             surfaces = bootstrap.surfaces.orEmpty().mapNotNull { s -> s.string("id")?.let { it to s } }.toMap(),
             userId = bootstrap.profile?.string("userId"),
+            profilePhoto = photoOf(bootstrap.profile),
             // Merged by version rather than replaced: a snapshot read while a
             // write was answered never undoes the newer copy. Nothing is lost
             // that way, as a cleared setting stays a setting with a null value.
             settings = bootstrap.userSettings?.let { mergeSettings(settings, it) } ?: settings,
             pendingSettings = pendingSettings,
-            cursor = bootstrap.cursor ?: cursor,
+            // The snapshot's cursor is taken whatever it sorts against the one held ([withHello]);
+            // an empty one (the cluster's event Redis unreachable) names no place, so the stream's stays.
+            cursor = bootstrap.cursor?.takeIf { it.isNotEmpty() } ?: cursor,
             loaded = true,
+            userSettingsSupported = bootstrap.userSettings != null,
         )
+    }
+
+    /**
+     * The snapshot, and then again every event in [since] (those applied while it was read) past
+     * its cursor: the snapshot already holds those at or below it, and replaces the copies the
+     * newer ones left, so without them a newer change would be undone until its resource changed
+     * again. Replaying is free for the rest, which versions decide. An empty cursor covers nothing.
+     */
+    fun withBootstrap(bootstrap: WireDesktopBootstrap, since: List<AgentEvent>): AgentCatalog {
+        val covered = bootstrap.cursor?.takeIf { it.isNotEmpty() }
+        return since.fold(withBootstrap(bootstrap)) { catalog, event ->
+            val at = event.cursor
+            if (covered != null && at != null && at.isNotEmpty() && at <= covered) catalog else catalog.apply(event).catalog
+        }
     }
 
     /** A task as `POST /v0/tasks` or `GET /v0/tasks/:id` answered it, with the caller's membership. */
@@ -130,14 +157,80 @@ data class AgentCatalog(
         return if (index == agents) this else copy(agents = index)
     }
 
-    /** The person left [surfaceId]: out of their list until a snapshot says otherwise. */
-    fun withoutSurface(surfaceId: String): AgentCatalog =
-        if (surfaceId in surfaces) copy(surfaces = surfaces - surfaceId) else this
+    /** The person left [surfaceId]: out of their list until a snapshot says otherwise; still in the catalog. */
+    fun withoutSurface(surfaceId: String): AgentCatalog {
+        val surface = surfaces[surfaceId] ?: return this
+        val members = (surface["members"] as? JsonArray).orEmpty()
+        val left = members.filterNot { it is JsonObject && it.string("userId") == userId }
+        if (left.size == members.size) return this
+        return copy(surfaces = surfaces + (surfaceId to JsonObject(surface + ("members" to JsonArray(left)))))
+    }
+
+    /**
+     * The person joined [surfaceId] (desktop's optimistic `surfaceJoin`): it
+     * goes last in their list until the computer's answer or a snapshot
+     * places it.
+     */
+    fun withJoinedSurface(surfaceId: String): AgentCatalog {
+        val surface = surfaces[surfaceId] ?: return this
+        val user = userId
+        val members = (surface["members"] as? JsonArray).orEmpty()
+        if (members.any { (it as? JsonObject)?.string("userId") == user }) return this
+        // Decimal fractional keys sort as text, so the last key with a 1 after it sorts after every other.
+        val last = surfaces.values.flatMap { s -> (s["members"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>() }
+            .filter { it.string("userId") == user }.mapNotNull { it.string("orderKey") }.maxOrNull()
+        val member = JsonObject(mapOf("userId" to JsonPrimitive(user), "orderKey" to JsonPrimitive((last ?: "") + "1")))
+        return copy(surfaces = surfaces + (surfaceId to JsonObject(surface + ("members" to JsonArray(members + member)))))
+    }
+
+    /** A Surface as the computer answered a write (`{surface}`); the higher `version` wins. */
+    fun withSurface(surface: JsonObject): AgentCatalog {
+        val id = surface.string("id") ?: return this
+        if (!newer(surface, surfaces[id])) return this
+        return copy(surfaces = surfaces + (id to surface))
+    }
+
+    /**
+     * A task left or archived, a bot archived or a subtask ([kind] `agent`)
+     * archived here and taken by the computer: out of home until a
+     * snapshot says otherwise, so it doesn't come back between the answer
+     * and the event that says so.
+     */
+    fun withoutListed(kind: String, id: String): AgentCatalog = when (kind) {
+        "task" -> if (id in memberships || id in tasks) copy(tasks = tasks - id, memberships = memberships - id) else this
+        "bot" -> if (id in bots) copy(bots = bots - id) else this
+        "agent" -> if (id in agents) copy(agents = agents - id) else this
+        "surface" -> withoutSurface(id)
+        else -> this
+    }
+
+    /** A task or bot ([kind]) renamed here and taken: it wears [name] until the computer's event brings its own copy. */
+    fun withName(kind: String, id: String, name: String): AgentCatalog {
+        fun renamed(map: Map<String, JsonObject>) = map[id]?.let { map + (id to JsonObject(it + ("name" to JsonPrimitive(name)))) }
+        return when (kind) {
+            "task" -> renamed(tasks)?.let { copy(tasks = it) }
+            "bot" -> renamed(bots)?.let { copy(bots = it) }
+            else -> null
+        } ?: this
+    }
+
+    /**
+     * A stream's `hello`. Cursors are ordered only within one unbroken stream: one that didn't
+     * resume the cursor sent (a fresh stream, or a gap) is live from its own cursor, which is
+     * taken even when it sorts below the one held. After the cluster's cutover a quiet tenant's
+     * head sorts below every cursor from before, and holding on to the greater one would meet a
+     * gap on every connect (`proofs/`, `Cursor.no_gap_loop`).
+     */
+    fun withHello(hello: AgentHello): AgentCatalog {
+        val start = hello.cursor?.takeIf { it.isNotEmpty() } ?: return this
+        return if (hello.resumed && !hello.gap) this else copy(cursor = start)
+    }
 
     /** [event] applied, for the kinds home shows; anything else leaves the catalog as it is. */
     fun apply(event: AgentEvent): Applied {
         val data = event.data
-        val moved = event.cursor?.let { copy(cursor = it) } ?: this
+        // Within the stream the cursor only moves forward: what is at or below it is already here.
+        val moved = event.cursor?.takeIf { it.isNotEmpty() && (cursor == null || it > cursor) }?.let { copy(cursor = it) } ?: this
         return when (event.type) {
             "project.created" -> moved.created(data["project"], "project")
             "workspace.created" -> moved.created(data["workspace"], "workspace")
@@ -162,10 +255,13 @@ data class AgentCatalog(
                 val taskId = (data["membership"] as? JsonObject)?.string("taskId")
                 Applied(if (taskId == null) moved else moved.copy(memberships = memberships - taskId))
             }
+            // Standalone, the whole profile comes; a team's is only who changed ([withProfile] when read).
+            "profile.updated" -> Applied((data["profile"] as? JsonObject)?.let(moved::withProfile) ?: moved)
             // A whole setting, not a version-chained diff: the greater version wins.
             "user_settings.updated" -> Applied((data["setting"] as? JsonObject)?.let(moved::withSetting) ?: moved)
-            // Who is in a Surface and where it sits in their list come only whole, with the snapshot (as iOS reads them).
-            else -> if (event.type.startsWith("surface.")) Applied(moved, listOf(Stale(Stale.SNAPSHOT, ""))) else Applied(moved)
+            // Who is in a Surface and where it sits in their list come only whole, with the snapshot (as iOS reads them),
+            // and so does what a vault lets the person do, which its access rules or their teams change (a role, before teams).
+            else -> if (event.type.startsWith("surface.") || event.type == "vault.settings.updated" || event.type.startsWith("team.") || event.type.startsWith("role.")) Applied(moved, listOf(Stale(Stale.SNAPSHOT, ""))) else Applied(moved)
         }
     }
 

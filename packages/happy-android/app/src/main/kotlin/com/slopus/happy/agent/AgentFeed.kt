@@ -14,16 +14,31 @@ sealed interface AgentFeedRow {
         override val key get() = "section-${section.key}"
     }
 
-    /** Desktop's fixed Artifacts row, first on home: the agent's artifacts, newest first. */
+    /** Desktop's fixed Artifacts row, under Activity: the agent's artifacts, newest first. */
     data object Artifacts : AgentFeedRow {
         override val key get() = "artifacts"
     }
 
+    /** Desktop's Plugins row under Artifacts, where the connection has plugins: those installed and the rest it offers. */
+    data object Plugins : AgentFeedRow {
+        override val key get() = "plugins"
+    }
+
+    /** Desktop's Pipelines row under Plugins, where the server runs pipelines: them and every run. */
+    data object Pipelines : AgentFeedRow {
+        override val key get() = "pipelines"
+    }
+
+    /** Desktop's Feed row (Activity), first on home, while the computer keeps a feed for the person: how many entries they haven't seen. */
+    data class Feed(val unread: Int) : AgentFeedRow {
+        override val key get() = "feed"
+    }
     /**
-     * A Surface the person joined: a todo list, a document, a calendar, a
-     * system monitor or a chat ([type]). It opens on its own page.
+     * A Surface: a system monitor, a vault or a chat ([type]), as search
+     * finds it; home lists none. It opens on its own page. A [locked] vault
+     * is listed for the team, but the person's role can't open it.
      */
-    data class Surface(val id: String, val name: String, val type: String) : AgentFeedRow {
+    data class Surface(val id: String, val name: String, val type: String, val locked: Boolean = false) : AgentFeedRow {
         override val key get() = "surface-$id"
     }
 
@@ -69,6 +84,14 @@ sealed interface AgentFeedRow {
         override val key get() = "agent-$agentId"
 
         /**
+         * This row as its line draws it (iOS 2932427fe): what only orders or
+         * nests it ([activityAt], [parentId]) or only opens it elsewhere
+         * ([workspaceId]) left out, so a working agent's activity ticking
+         * redraws nothing.
+         */
+        fun drawn(): Conversation = if (activityAt == 0L && parentId == null && workspaceId == null) this else copy(activityAt = 0, parentId = null, workspaceId = null)
+
+        /**
          * Desktop's `activity == "running"` (summaryActivity): a question
          * waiting on the person outranks everything; then work handed to a
          * subtask counts as this conversation's; then its own turn runs,
@@ -77,6 +100,11 @@ sealed interface AgentFeedRow {
         val running: Boolean get() = !blocked && (delegating || (working && !waiting))
     }
 }
+
+/** One of home's fixed places, a page of the phone's own: Activity, Artifacts, Plugins or Pipelines. */
+val AgentFeedRow.homePage: Boolean
+    get() = this is AgentFeedRow.Feed || this == AgentFeedRow.Artifacts || this == AgentFeedRow.Plugins ||
+        this == AgentFeedRow.Pipelines
 
 enum class ConversationKind { Bot, Task, Project, Subtask }
 
@@ -115,7 +143,10 @@ enum class AgentFeedSection(val key: String) { Places("places"), Bots("bots"), T
 
 /** What home shows for an agent connection. [loaded] is false until a snapshot (cached or read) is in. */
 @Immutable
-data class AgentFeed(val loaded: Boolean = false, val rows: List<AgentFeedRow> = emptyList()) {
+data class AgentFeed(
+    val loaded: Boolean = false,
+    val rows: List<AgentFeedRow> = emptyList(),
+) {
     val conversations: List<AgentFeedRow.Conversation> get() = rows.filterIsInstance<AgentFeedRow.Conversation>()
 
     /** The name home shows for [agentId]'s row; null if home has no row for it or the row has no name yet. */
@@ -128,21 +159,39 @@ data class AgentFeed(val loaded: Boolean = false, val rows: List<AgentFeedRow> =
 
         /**
          * iOS's home (SidebarRows.swift), in the agent's own orders, never
-         * by activity, so nothing moves while nothing is done: Artifacts and
-         * the Surfaces the person joined (in their own order), the bots
+         * by activity, so nothing moves while nothing is done: desktop's places
+         * (Activity, Artifacts, Plugins, Pipelines; the phone's drawer's
+         * order) and Happy Cloud's shared bot
+         * ([BotKind.Shared]), then the other bots
          * (catalog order), then the tasks in the person's list (their
          * order), then the projects, each a folder over its root
          * workspace's conversations, then each worktree's folder over its
          * own. Under each conversation, its active subtasks, at most two
          * levels (API.md, "Agents"); a worktree a bot's or task's subtask
-         * works in is listed under that subtask only. Archived ones, hidden
-         * subagents and Stem Cells' Surfaces are left out, and the projects
-         * altogether while the person hides them on the desktop
-         * ([AgentCatalog.projectsHidden]), and the Surfaces being left
-         * ([leaving]), gone at once while the agent is asked.
+         * works in is listed under that subtask only. Archived ones and
+         * hidden subagents are left out, and the projects altogether while
+         * the person hides them on the desktop
+         * ([AgentCatalog.projectsHidden]). Surfaces are no rows (desktop
+         * c17b54ce): they open from links and search. What this phone has
+         * on its way ([intents]) shows already: a chat read has no dot, a
+         * task, bot or subtask archived is gone, a task or bot renamed
+         * wears its new name.
          */
-        fun derive(catalog: AgentCatalog, leaving: Set<String> = emptySet(), git: Map<String, WorkspaceLineChanges> = emptyMap()): AgentFeed {
+        fun derive(
+            catalog: AgentCatalog,
+            git: Map<String, WorkspaceLineChanges> = emptyMap(),
+            intents: IntentOverlay = IntentOverlay(),
+            /** The Feed's unread count; null where there is no Feed. */
+            feedUnread: Int? = null,
+            /** Team members read so far ([TeamDirectory]), whose faces their tasks wear. */
+            users: Map<String, TeamUser> = emptyMap(),
+            /** The connection has plugins: a Plugins row under Artifacts. */
+            plugins: Boolean = false,
+            /** The server runs pipelines: a Pipelines row under Plugins. */
+            pipelines: Boolean = false,
+        ): AgentFeed {
             if (!catalog.loaded) return Empty
+            val removed = intents.removed
             val rows = ArrayList<AgentFeedRow>()
             val shown = HashSet<String>()
 
@@ -154,7 +203,10 @@ data class AgentFeed(val loaded: Boolean = false, val rows: List<AgentFeedRow> =
                 agentId: String, title: String?, kind: ConversationKind, depth: Int,
                 picture: String? = null, thumbhash: String? = null, parentId: String? = null, nesting: Int = 0,
                 seed: String? = null, happy: Boolean = false,
+                /** A bot muted on the desktop: listed, its subtasks too, without activity or unread (iOS SidebarRows' `muted`). */
+                muted: Boolean = false,
             ): Boolean {
+                if (agentId in removed) return false
                 val agent = catalog.agents[agentId] ?: return false
                 val wire = AgentCatalog.decodeAgent(agent) ?: return false
                 if (wire.archivedAt != null || !wire.visible || !shown.add(agentId)) return false
@@ -168,12 +220,12 @@ data class AgentFeed(val loaded: Boolean = false, val rows: List<AgentFeedRow> =
                     thumbhash = thumbhash,
                     seed = seed,
                     happy = happy,
-                    working = wire.working,
-                    unread = wire.unread != null,
-                    blocked = wire.pendingQuestionId != null,
+                    working = !muted && wire.working,
+                    unread = !muted && wire.unread != null && agentId !in intents.read,
+                    blocked = !muted && wire.pendingQuestionId != null,
                     activityAt = wire.unread?.since ?: wire.updatedAt,
                     parentId = parentId,
-                    waiting = wire.wait != null,
+                    waiting = !muted && wire.wait != null,
                     workspaceId = wire.workspaceId,
                     lineChanges = git[wire.workspaceId]?.takeIf { it.visible },
                 )
@@ -181,7 +233,7 @@ data class AgentFeed(val loaded: Boolean = false, val rows: List<AgentFeedRow> =
                 if (nesting < 2) {
                     for (child in (agent["subtasks"] as? JsonArray).orEmpty()) {
                         val childId = (child as? JsonObject)?.string("id") ?: continue
-                        if (agentRows(childId, null, ConversationKind.Subtask, depth + 1, parentId = agentId, nesting = nesting + 1)) delegating = true
+                        if (agentRows(childId, null, ConversationKind.Subtask, depth + 1, parentId = agentId, nesting = nesting + 1, muted = muted)) delegating = true
                     }
                 }
                 val row = rows[at] as AgentFeedRow.Conversation
@@ -216,35 +268,49 @@ data class AgentFeed(val loaded: Boolean = false, val rows: List<AgentFeedRow> =
             }
             (bots + tasks).forEach { owner -> (owner["agent"] as? JsonObject)?.string("id")?.let(::collect) }
 
+            /** A bot's row and its subtasks', as the Bots list draws it. */
+            fun botRows(bot: JsonObject) {
+                val agentId = (bot["agent"] as? JsonObject)?.string("id") ?: return
+                val id = bot.string("id") ?: return
+                // Hidden or muted on the desktop, as its sidebar has it (desktop 731c8bbc, 1dc8b566).
+                if (DesktopSettings.botHidden(catalog.settingValues, id) || id in removed) return
+                val avatar = bot["avatar"] as? JsonObject
+                val picture = avatar?.let { "/v0/bots/${AgentClient.escape(id)}/avatar" }
+                val happy = bot.string("systemKey") == "chief_of_staff"
+                agentRows(
+                    agentId, intents.titles[id] ?: bot.string("name"), ConversationKind.Bot, 0, picture, avatar?.string("thumbhash"), seed = id, happy = happy,
+                    muted = DesktopSettings.botMuted(catalog.settingValues, id),
+                )
+            }
+
+            // Happy Cloud's shared bot is a place of its own, the last of them; only owners are sent one.
+            val (shared, listed) = bots.partition { BotKind.of(it) == BotKind.Shared }
+            // The drawer's order (Steve): Activity, Artifacts, then Plugins and Pipelines.
             section(AgentFeedSection.Places) {
+                feedUnread?.let { rows += AgentFeedRow.Feed(it) }
                 rows += AgentFeedRow.Artifacts
-                catalog.surfaces.values
-                    .filter { it.string("status") != "archived" && it["archivedAt"].isNullish() }
-                    .mapNotNull { surface ->
-                        val member = (surface["members"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
-                            .firstOrNull { catalog.userId != null && it.string("userId") == catalog.userId } ?: return@mapNotNull null
-                        surface to member.string("orderKey").orEmpty()
-                    }
-                    .sortedWith(compareBy({ it.second }, { it.first.string("id") }))
-                    .forEach { (surface, _) ->
-                        val id = surface.string("id")?.takeIf { it !in leaving } ?: return@forEach
-                        rows += AgentFeedRow.Surface(id, surface.string("name").orEmpty(), surface.string("type").orEmpty())
-                    }
+                if (plugins) rows += AgentFeedRow.Plugins
+                if (pipelines) rows += AgentFeedRow.Pipelines
+                shared.forEach(::botRows)
             }
-            section(AgentFeedSection.Bots) {
-                bots.forEach { bot ->
-                    val agentId = (bot["agent"] as? JsonObject)?.string("id") ?: return@forEach
-                    val id = bot.string("id") ?: return@forEach
-                    val avatar = bot["avatar"] as? JsonObject
-                    val picture = avatar?.let { "/v0/bots/${AgentClient.escape(id)}/avatar" }
-                    val happy = bot.string("systemKey") == "chief_of_staff"
-                    agentRows(agentId, bot.string("name"), ConversationKind.Bot, 0, picture, avatar?.string("thumbhash"), seed = id, happy = happy)
-                }
-            }
+            section(AgentFeedSection.Bots) { listed.forEach(::botRows) }
             section(AgentFeedSection.Tasks) {
                 tasks.forEach { task ->
                     val agentId = (task["agent"] as? JsonObject)?.string("id") ?: return@forEach
-                    agentRows(agentId, task.string("name"), ConversationKind.Task, 0, seed = task.string("id") ?: agentId)
+                    val id = task.string("id")
+                    if (id != null && id in removed) return@forEach
+                    // In a team a task wears its author's face (iOS a2597f4d6): the person's own from the profile,
+                    // another member's as read, else that member's placeholder.
+                    val author = task.string("ownerUserId")?.takeIf { catalog.userId != null }
+                    val photo = when (author) {
+                        null -> null
+                        catalog.userId -> catalog.profilePhoto
+                        else -> users[author]?.photo
+                    }
+                    agentRows(
+                        agentId, id?.let(intents.titles::get) ?: task.string("name"), ConversationKind.Task, 0,
+                        picture = author?.takeIf { photo != null }?.let(TeamUser::photoPath), thumbhash = photo, seed = author ?: id ?: agentId,
+                    )
                 }
             }
             if (!catalog.projectsHidden) section(AgentFeedSection.Projects) {
@@ -287,3 +353,7 @@ data class AgentFeed(val loaded: Boolean = false, val rows: List<AgentFeedRow> =
         }
     }
 }
+
+/** The Chief of Staff's name as the computer calls it: the `chief_of_staff` bot's ([AgentFeedRow.Conversation.happy]); null until listed or unnamed. */
+fun AgentFeed.chiefOfStaffName(): String? =
+    rows.firstNotNullOfOrNull { row -> (row as? AgentFeedRow.Conversation)?.takeIf { it.happy }?.title?.takeIf { it.isNotBlank() } }

@@ -57,8 +57,13 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.slopus.happy.R
+import com.slopus.happy.ui.call.SheetStatusIcons
 import com.slopus.happy.browser.BrowserPolicy
+import com.slopus.happy.connection.CloudInviteLink
+import com.slopus.happy.references.HappyReferences
+import com.slopus.happy.ui.connect.DeepLinks
 import com.slopus.happy.ui.components.MaterialSymbols
+import com.slopus.happy.ui.components.TrackOverlay
 import com.slopus.happy.ui.theme.HappyTheme
 import com.slopus.happy.ui.theme.happyTextStyle
 import kotlinx.coroutines.launch
@@ -92,10 +97,27 @@ class LinkOpener internal constructor(
     private val tap: (String) -> Unit,
     private val inApp: (String) -> Unit,
     private val external: (String) -> Unit,
+    private val opensUrl: (String) -> Boolean = { true },
 ) {
-    fun open(url: String) = tap(url)
-    fun openInApp(url: String) = inApp(url)
-    fun openExternal(url: String) = external(url)
+    /**
+     * A Happy Cloud invite goes to its invite screen and nowhere else,
+     * whichever way it was asked for (a tap, or the menu's in-app or
+     * outside browser): its token must reach no browser, route or history.
+     */
+    fun open(url: String) {
+        if (!DeepLinks.offerCloudInvite(url)) tap(url)
+    }
+
+    /** Whether a tap on [url] opens anything; false for an app's own link that goes nowhere here (a Happy link shown as a button is its words then). */
+    fun opens(url: String): Boolean = opensUrl(url)
+
+    fun openInApp(url: String) {
+        if (!DeepLinks.offerCloudInvite(url)) inApp(url)
+    }
+
+    fun openExternal(url: String) {
+        if (!DeepLinks.offerCloudInvite(url)) external(url)
+    }
 
     /** The link whose menu is up. */
     var menu: String? by mutableStateOf(null)
@@ -107,24 +129,41 @@ class LinkOpener internal constructor(
 
     companion object {
         /**
-         * Agent mode: web links in the in-app browser through [connectionId]
+         * Agent mode: what the app opens itself ([app]: a reference, a Happy
+         * URL) there, web links in the in-app browser through [connectionId]
          * ([navigateBrowser] pushes it), anything else (`mailto:`, `tel:`) to
          * the system, as `BrowserPolicy.route` sorts them.
          */
-        fun agent(context: Context, computer: String, navigateBrowser: (String) -> Unit): LinkOpener {
+        fun agent(
+            context: Context,
+            computer: String,
+            app: (String) -> Boolean = { false },
+            /** Whether one of the app's own links opens anything ([com.slopus.happy.ui.connection.HappyLinks.opens]); a screen that opens none, none. */
+            opens: (String) -> Boolean = { url -> !com.slopus.happy.agent.HappyUrls.owns(url) },
+            navigateBrowser: (String) -> Unit,
+        ): LinkOpener {
             val browse = { url: String ->
-                if (BrowserPolicy.route(url) == BrowserPolicy.Route.Web) navigateBrowser(url) else openOutside(context, url)
+                when {
+                    app(url) -> Unit
+                    BrowserPolicy.route(url) == BrowserPolicy.Route.Web -> navigateBrowser(url)
+                    else -> openOutside(context, url).let {}
+                }
             }
-            return LinkOpener(proxied = true, computer = computer, tap = browse, inApp = browse, external = { openOutside(context, it) })
+            return LinkOpener(proxied = true, computer = computer, tap = browse, inApp = browse, external = { openOutside(context, it) }, opensUrl = opens)
         }
 
-        /** Legacy mode: a tap does what [system] always did; "in the app" is a Custom Tab, [dark] or light as the app is. */
-        fun legacy(context: Context, system: UriHandler, dark: Boolean = false): LinkOpener = LinkOpener(
+        /**
+         * Legacy mode: a tap does what [system] always did; "in the app" is a Custom Tab, [dark] or light as the app is.
+         * [app] takes what the app opens itself first: a share link, on its agent connection.
+         */
+        fun legacy(context: Context, system: UriHandler, dark: Boolean = false, app: (String) -> Boolean = { false }): LinkOpener = LinkOpener(
             proxied = false,
             computer = null,
-            tap = system::openUri,
+            // The app's own links are an agent connection's; the system has nothing to open them with.
+            tap = { url -> if (!app(url) && !com.slopus.happy.agent.HappyUrls.owns(url)) system.openUri(url) },
             inApp = { url -> if (BrowserPolicy.route(url) == BrowserPolicy.Route.Web) openCustomTab(context, url, dark) else openOutside(context, url) },
             external = { openOutside(context, it) },
+            opensUrl = { url -> !com.slopus.happy.agent.HappyUrls.owns(url) },
         )
     }
 }
@@ -145,8 +184,25 @@ fun ProvideLinks(opener: LinkOpener, content: @Composable () -> Unit) {
     }
 }
 
-/** A Custom Tab for [url] in the app's theme, not the system's, else whatever opens it. */
+/**
+ * A page's navigation to [url] (a WebView's `shouldOverrideUrlLoading`),
+ * when [url] is at a Happy Cloud invite's address
+ * ([CloudInviteLink.of]): true, and the page must not load it, in any
+ * frame, so the token reaches no page, page history or storage. Where the
+ * person [followed] it in the page itself (a tap, a redirect on the way
+ * to a page, or all the page had to show) it opens its invite screen, by
+ * the path a link from outside takes; a frame's or a script's own
+ * navigation opens nothing. False for any other address.
+ */
+internal fun cloudInviteNavigation(url: String, followed: () -> Boolean): Boolean {
+    if (CloudInviteLink.of(url) == null) return false
+    if (followed()) DeepLinks.offerCloudInvite(url)
+    return true
+}
+
+/** A Custom Tab for [url] in the app's theme, not the system's, else whatever opens it. A Happy Cloud invite opens its invite screen instead. */
 internal fun openCustomTab(context: Context, url: String, dark: Boolean) {
+    if (DeepLinks.offerCloudInvite(url)) return
     try {
         CustomTabsIntent.Builder().setShowTitle(true)
             .setColorScheme(if (dark) CustomTabsIntent.COLOR_SCHEME_DARK else CustomTabsIntent.COLOR_SCHEME_LIGHT)
@@ -163,8 +219,9 @@ internal fun openCustomTab(context: Context, url: String, dark: Boolean) {
  * handler, the message's long-press copy menu or text selection see it: a
  * tap opens the link as its annotation would, a long press (with a haptic)
  * opens [LocalLinkOpener]'s menu and nothing else. Moving past the touch
- * slop lets go, so a drag that starts on a link still scrolls. Links that
- * aren't web addresses, and screens without a [LinkOpener], are untouched.
+ * slop lets go, so a drag that starts on a link still scrolls. The app's
+ * own links ([HappyReferences.opensInApp]) only open, on a tap. Other links
+ * that aren't web addresses, and screens without a [LinkOpener], are untouched.
  */
 @Composable
 fun Modifier.webLinkGestures(text: AnnotatedString, layout: State<TextLayoutResult?>): Modifier {
@@ -187,7 +244,9 @@ internal fun Modifier.webLinkGestures(key: Any, find: (Offset) -> Link?): Modifi
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             val link = linkAt(down.position) ?: return@awaitEachGesture
-            val url = link.url ?: return@awaitEachGesture
+            // The app's own links (a Happy URL, a share link) open on a tap and have no menu.
+            val url = link.url
+            if (url == null && link.target?.let(HappyReferences::opensInApp) != true) return@awaitEachGesture
             down.consume()
             val slop = viewConfiguration.touchSlop
             val ended = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
@@ -205,7 +264,7 @@ internal fun Modifier.webLinkGestures(key: Any, find: (Offset) -> Link?): Modifi
             when (ended) {
                 true -> link.activate(handler)
                 false -> Unit
-                null -> {
+                null -> if (url != null) {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     opener.showMenu(url)
                     // The rest of this touch is the menu's: no click, copy menu or selection under it.
@@ -249,13 +308,15 @@ internal fun linkAt(text: AnnotatedString, layout: TextLayoutResult, position: O
     return null
 }
 
-/** A link in text: its web address, if it has one, and what tapping it does. */
+/** A link in text: where it goes ([target]), its web address if that is one ([url]), and what tapping it does. */
 internal class Link(private val annotation: LinkAnnotation) {
-    val url: String? = when (annotation) {
+    val target: String? = when (annotation) {
         is LinkAnnotation.Url -> annotation.url
         is LinkAnnotation.Clickable -> annotation.tag
         else -> null
-    }?.takeIf { BrowserPolicy.route(it) == BrowserPolicy.Route.Web }
+    }
+    // A share link is the app's own to open, not a page: it has no browser menu (desktop 5a4c075c).
+    val url: String? = target?.takeIf { BrowserPolicy.route(it) == BrowserPolicy.Route.Web && com.slopus.happy.agent.HappyShareLinks.parse(it) == null }
 
     fun activate(handler: UriHandler) {
         val listener = annotation.linkInteractionListener
@@ -288,6 +349,7 @@ fun LinkMenu(opener: LinkOpener) {
             action()
         }
     }
+    TrackOverlay(true) { opener.menu = null }
     if (!com.slopus.happy.ui.components.LocalPageActive.current) return
     ModalBottomSheet(
         onDismissRequest = { opener.menu = null },
@@ -295,6 +357,7 @@ fun LinkMenu(opener: LinkOpener) {
         containerColor = colors.surface,
         modifier = Modifier.testTag(LinkTags.MENU),
     ) {
+        SheetStatusIcons()
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp)) {
             Text(
                 url,

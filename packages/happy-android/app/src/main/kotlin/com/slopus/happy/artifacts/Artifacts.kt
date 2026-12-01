@@ -5,6 +5,7 @@ import com.slopus.happy.chat.arr
 import com.slopus.happy.chat.num
 import com.slopus.happy.chat.obj
 import com.slopus.happy.chat.str
+import com.slopus.happy.genui.GEN_UI_RENDER_PATH
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -35,9 +36,14 @@ data class ArtifactRef(
     }
 }
 
-/** One file of an artifact version, as its manifest lists it. */
+/**
+ * One file of an artifact version, as its manifest lists it. A picture or
+ * recording may carry its ThumbHash and whether the computer keeps a still
+ * [preview] of it (API.md "Media metadata and previews"); older daemons
+ * send neither.
+ */
 @Immutable
-data class ArtifactFile(val path: String, val mimeType: String, val size: Long) {
+data class ArtifactFile(val path: String, val mimeType: String, val size: Long, val thumbhash: String? = null, val preview: Boolean = false) {
     val name: String get() = path.substringAfterLast('/')
     val isVideo: Boolean get() = mimeType.startsWith("video/")
     /** A picture or a recording: shown natively, in the gallery and the viewer. */
@@ -65,8 +71,63 @@ data class ArtifactFile(val path: String, val mimeType: String, val size: Long) 
                 path = o["path"].str ?: return null,
                 mimeType = o["mimeType"].str ?: "application/octet-stream",
                 size = o["size"].num?.toLong() ?: 0,
+                thumbhash = o["thumbhash"].str,
+                preview = o["preview"].obj != null,
             )
         }
+    }
+}
+
+/**
+ * The picture the Feed shows for an artifact's version (API.md "Covers"):
+ * one of its files, in one of the standard shapes, so a post knows its
+ * height before the picture is read. Older daemons send none.
+ */
+@Immutable
+data class ArtifactCover(
+    val path: String,
+    val mimeType: String,
+    val aspect: Aspect,
+    /** Its placeholder until the picture lands; null when the computer couldn't make one, or an older one. */
+    val thumbhash: String? = null,
+    /** The computer keeps a still preview of it (`preview: { width, height }`), which a list's slot reads instead of the file. */
+    val preview: Boolean = false,
+) {
+    /** The shapes a cover comes in: 16:9 or 1:1, width over height. */
+    enum class Aspect(val wire: String, val ratio: Float) {
+        Wide("wide", 16f / 9f),
+        Square("square", 1f),
+    }
+
+    /** A picture this phone decodes: anything else (the daemon sends none) keeps the row. */
+    val drawable: Boolean get() = mimeType.substringBefore(';').trim().lowercase() in DECODED
+
+    companion object {
+        private val DECODED = setOf("image/png", "image/jpeg", "image/webp", "image/gif")
+
+        /**
+         * The wire's `cover`; null for `null` or an absent one, and for an
+         * `aspect` this phone doesn't know (a newer shape, or an older daemon's
+         * cover without one), which keeps the row.
+         */
+        fun parse(value: JsonElement?): ArtifactCover? {
+            val o = value.obj ?: return null
+            val path = o["path"].str?.takeIf { it.isNotEmpty() } ?: return null
+            val aspect = o["aspect"].str.let { wire -> Aspect.entries.firstOrNull { it.wire == wire } } ?: return null
+            return ArtifactCover(path, o["mimeType"].str.orEmpty(), aspect, o["thumbhash"].str, o["preview"].obj != null)
+        }
+
+        /** The most of a summary shown (the daemon's own limit). */
+        const val SUMMARY_MAX = 5000
+
+        /** The wire's `summary`: post-length text with its line breaks, or null for none. */
+        fun summary(value: JsonElement?): String? =
+            value.str?.replace("\r\n", "\n")?.trim()?.take(SUMMARY_MAX)?.takeIf { it.isNotEmpty() }
+
+        private val BACKGROUND = Regex("^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+
+        /** The wire's `background` (API.md "Backgrounds"): `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa` in lower case, and nothing else. */
+        fun background(value: JsonElement?): String? = value.str?.takeIf { BACKGROUND.matches(it) }?.lowercase()
     }
 }
 
@@ -82,10 +143,32 @@ data class ArtifactVersion(
     val entry: ArtifactFile?,
     val files: List<ArtifactFile>,
     val liveUrl: String? = null,
+    /** Its label, `major.minor` where the computer gives one (API.md "Versions"), else its number. */
+    val label: String = number.toString(),
+    /** When it was made; 0 where unknown. */
+    val createdAt: Long = 0,
+    /** Made by an agent rather than a person. */
+    val byAgent: Boolean = false,
+    /** The agent that made it (`createdBy` `{ kind: "agent" }`): a Gen UI version's origin. */
+    val origin: String? = null,
 ) {
     fun file(path: String): ArtifactFile? = files.firstOrNull { it.path == path } ?: entry?.takeIf { it.path == path }
 
+    /**
+     * A `gen_ui` version's render document, read by its path whether or not
+     * the manifest lists it: a Happy Agent lists `.genui/render.json`, a
+     * Happy Cloud server leaves it out of `files` and serves it all the same.
+     * A version without one fails when the read does, not before.
+     */
+    val genUiRender: ArtifactFile get() = file(GEN_UI_RENDER_PATH) ?: ArtifactFile(GEN_UI_RENDER_PATH, "application/json", 0)
+
     companion object {
+        private fun label(version: JsonObject): String {
+            val major = version["major"].num?.toInt()
+            val minor = version["minor"].num?.toInt()
+            return if (major != null && minor != null) "$major.$minor" else version["number"].num?.toInt().toString()
+        }
+
         fun parse(version: JsonObject?): ArtifactVersion? {
             version ?: return null
             val files = version["files"].arr.orEmpty().mapNotNull(ArtifactFile::parse)
@@ -101,6 +184,10 @@ data class ArtifactVersion(
                 entry = entry,
                 files = files,
                 liveUrl = version["live"].obj?.get("url").str,
+                label = label(version),
+                createdAt = version["createdAt"].num?.toLong() ?: 0,
+                byAgent = version["createdBy"].obj?.get("kind").str == "agent",
+                origin = version["createdBy"].obj?.takeIf { it["kind"].str == "agent" }?.get("agentId").str,
             )
         }
     }
@@ -119,12 +206,15 @@ sealed interface ArtifactShow {
     data class Gallery(val files: List<ArtifactFile>) : ArtifactShow
     data class Page(val file: ArtifactFile) : ArtifactShow
     data class Openable(val file: ArtifactFile) : ArtifactShow
+    /** A `gen_ui` version, drawn natively from the render document the computer compiled, never from its entry. */
+    data class GenUi(val render: ArtifactFile) : ArtifactShow
     data object Unavailable : ArtifactShow
 
     companion object {
-        /** [path] is the file a link opened; null for the entry. */
-        fun of(version: ArtifactVersion, path: String? = null): ArtifactShow {
+        /** [path] is the file a link opened; null for the entry. [type] is the artifact's. */
+        fun of(version: ArtifactVersion, path: String? = null, type: String = ""): ArtifactShow {
             if (path == null) version.liveUrl?.let { return Live(it) }
+            if (path == null && type == "gen_ui") return GenUi(version.genUiRender)
             val entry = version.entry ?: return Unavailable
             val wanted = path ?: entry.path
             val file = version.files.firstOrNull { it.path == wanted } ?: entry.takeIf { wanted == it.path } ?: return Unavailable
@@ -142,22 +232,19 @@ sealed interface ArtifactShow {
     }
 }
 
-/** A catalog page's row (`GET /v0/artifacts`), as iOS's list reads it. */
-@Immutable
-data class ArtifactListing(val items: List<ArtifactRef>, val next: String?) {
-    companion object {
-        fun parse(answer: JsonObject): ArtifactListing = ArtifactListing(
-            items = answer["artifacts"].arr.orEmpty().mapNotNull { item ->
-                val o = item.obj ?: return@mapNotNull null
-                ArtifactRef(
-                    id = o["id"].str ?: return@mapNotNull null,
-                    version = o["latestVersion"].num?.toInt() ?: 1,
-                    type = o["type"].str.orEmpty(),
-                    title = o["title"].str.orEmpty(),
-                    followsLatest = true,
-                )
-            },
-            next = answer["nextPageCursor"].str,
-        )
-    }
+/**
+ * The collaborative artifact types (API.md "Collaborative artifacts"): a
+ * todo list, a rich document and a calendar, whose content lives beside the
+ * catalog under their own routes and opens in its editor, never as a
+ * version's files. `document` stays the uploaded file's type.
+ */
+object CollaborativeType {
+    const val TODO = "todo"
+    const val DOCUMENT = "rich_document"
+    const val CALENDAR = "calendar"
+
+    /** What the Artifacts page's New menu makes, in its order. */
+    val all: List<String> = listOf(DOCUMENT, TODO, CALENDAR)
+
+    fun of(type: String?): Boolean = type in all
 }

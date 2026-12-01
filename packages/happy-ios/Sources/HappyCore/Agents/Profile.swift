@@ -116,8 +116,12 @@ extension AgentClient {
     /// `PATCH /v0/profile` with the name, naming `version` (`If-Match`).
     /// One that lost a race reads the newer version and saves over that,
     /// once, as a rename does.
-    public func renameProfile(_ name: String, version: String) async throws -> AgentWire.Profile {
-        let body: JSONValue = .object(["name": .string(name), "mutationId": .string(ClientID.make())])
+    /// `email`, when given, is saved with it (Create your profile sends the
+    /// one the server suggests).
+    public func renameProfile(_ name: String, email: String? = nil, version: String) async throws -> AgentWire.Profile {
+        var fields: [String: JSONValue] = ["name": .string(name), "mutationId": .string(ClientID.make())]
+        if let email, !email.isEmpty { fields["email"] = .string(email) }
+        let body: JSONValue = .object(fields)
         var version = version
         for attempt in 0..<2 {
             do {
@@ -131,7 +135,13 @@ extension AgentClient {
 
     /// `PUT /v0/profile/photo`: the image itself; the daemon works out its ThumbHash.
     public func setProfilePhoto(_ data: Data, contentType: String) async throws -> AgentWire.Profile {
-        try profile(from: await send("PUT", "/v0/profile/photo", raw: data, headers: ["Content-Type": contentType]))
+        try profile(from: await send("PUT", "/v0/profile/photo", raw: data, headers: ["Content-Type": contentType], category: .file))
+    }
+
+    /// `PUT /v0/node/avatar`: the server's own picture, the image itself
+    /// (`config.manage`).
+    public func setServerPicture(_ data: Data, contentType: String) async throws {
+        _ = try await send("PUT", "/v0/node/avatar", raw: data, headers: ["Content-Type": contentType], category: .file)
     }
 
     /// `DELETE /v0/profile/photo`.
@@ -142,7 +152,7 @@ extension AgentClient {
     /// `GET /v0/profile/photo`: the bytes and their ETag, or nil when they
     /// are still `etag`'s (`304`).
     public func profilePhoto(etag: String? = nil) async throws -> (data: Data, etag: String?)? {
-        let response = try await send("GET", "/v0/profile/photo", headers: etag.map { ["If-None-Match": $0] } ?? [:])
+        let response = try await send("GET", "/v0/profile/photo", headers: etag.map { ["If-None-Match": $0] } ?? [:], category: .file)
         if response.status == 304 { return nil }
         return (response.body, response.headers["etag"])
     }

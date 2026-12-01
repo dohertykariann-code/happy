@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FastifyInstance } from 'fastify';
 import { createDaemonControlServer } from './controlServer';
 
-const controlToken = 'a'.repeat(64);
+let controlToken: string;
 let server: FastifyInstance;
 let onHappySessionWebhook: ReturnType<typeof vi.fn>;
 
@@ -25,14 +25,16 @@ async function post(path: string, authorization?: string, body: object = {}) {
 
 beforeEach(async () => {
   onHappySessionWebhook = vi.fn();
-  server = createDaemonControlServer({
-    controlToken,
+  const control = createDaemonControlServer({
     getChildren: () => [],
-    stopSession: () => ({ success: true }),
+    stopSession: () => true,
     spawnSession: async () => ({ type: 'success', sessionId: 'spawned-session' }),
     requestShutdown: vi.fn(),
     onHappySessionWebhook,
   });
+  server = control.app;
+  controlToken = control.controlToken;
+  await server.ready();
 });
 
 afterEach(async () => {

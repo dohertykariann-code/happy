@@ -3,7 +3,8 @@
  * Provides endpoints for listing sessions, stopping sessions, and daemon shutdown
  */
 
-import fastify, { FastifyInstance } from 'fastify';
+import fastify from 'fastify';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { serializerCompiler, validatorCompiler, ZodTypeProvider } from 'fastify-type-provider-zod';
 import { logger } from '@/ui/logger';
@@ -11,54 +12,31 @@ import { Metadata } from '@/api/types';
 import { decodeBase64 } from '@/api/encryption';
 import { TrackedSession, SessionEncryptionData } from './types';
 import { SpawnSessionOptions, SpawnSessionResult } from '@/modules/common/registerCommonHandlers';
-import { controlTokensMatch, extractBearerToken } from './controlAuth';
-
-type DaemonControlServerOptions = {
-  getChildren: () => TrackedSession[];
-  stopSession: (sessionId: string) => { success: boolean; error?: string };
-  spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
-  requestShutdown: () => void;
-  onHappySessionWebhook: (sessionId: string, metadata: Metadata, encryption?: SessionEncryptionData) => void;
-  controlToken: string;
-  getConnectionStatus?: () => { machineId: string; cliVersion: string; serverUrl: string; connected: boolean };
-};
-
-export function startDaemonControlServer(options: DaemonControlServerOptions): Promise<{ port: number; stop: () => Promise<void> }> {
-  const app = createDaemonControlServer(options);
-  return new Promise((resolve) => {
-    app.listen({ port: 0, host: '127.0.0.1' }, (err, address) => {
-      if (err) {
-        logger.debug('[CONTROL SERVER] Failed to start:', err);
-        throw err;
-      }
-
-      const port = parseInt(address.split(':').pop()!);
-      logger.debug(`[CONTROL SERVER] Started on port ${port}`);
-
-      resolve({
-        port,
-        stop: async () => {
-          logger.debug('[CONTROL SERVER] Stopping server');
-          await app.close();
-          logger.debug('[CONTROL SERVER] Server stopped');
-        }
-      });
-    });
-  });
-}
-
 export function createDaemonControlServer({
   getChildren,
   stopSession,
   spawnSession,
   requestShutdown,
   onHappySessionWebhook,
-  controlToken,
   getConnectionStatus,
-}: DaemonControlServerOptions): FastifyInstance {
-  const app = fastify({
-    logger: false // We use our own logger
+}: {
+  getChildren: () => TrackedSession[];
+  stopSession: (sessionId: string) => boolean;
+  spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
+  requestShutdown: () => void;
+  onHappySessionWebhook: (sessionId: string, metadata: Metadata, encryption?: SessionEncryptionData) => void;
+  getConnectionStatus?: () => { machineId: string; cliVersion: string; serverUrl: string; connected: boolean };
+}) {
+  const controlToken = randomBytes(32).toString('hex');
+  const expected = Buffer.from(`Bearer ${controlToken}`);
+  const app = fastify({ logger: false });
+  app.addHook('onRequest', async (request, reply) => {
+    const provided = Buffer.from(request.headers.authorization ?? '');
+    if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+      return reply.code(401).send({ error: 'Unauthorized' });
+    }
   });
+  app.register(async (app) => {
 
   // Set up Zod type provider
   app.setValidatorCompiler(validatorCompiler);
@@ -66,15 +44,6 @@ export function createDaemonControlServer({
   const typed = app.withTypeProvider<ZodTypeProvider>();
 
   typed.post('/status', async () => getConnectionStatus?.() ?? { machineId: null, connected: false });
-
-  app.addHook('onRequest', (request, reply, done) => {
-    const providedToken = extractBearerToken(request.headers.authorization);
-    if (!controlTokensMatch(controlToken, providedToken)) {
-      reply.code(401).send({ error: 'Unauthorized' });
-      return;
-    }
-    done();
-  });
 
   // Session reports itself after creation
   typed.post('/session-started', {
@@ -164,7 +133,7 @@ export function createDaemonControlServer({
     const { sessionId } = request.body;
 
     logger.debug(`[CONTROL SERVER] Stop session request: ${sessionId}`);
-    return stopSession(sessionId);
+    return { success: stopSession(sessionId) };
   });
 
   // Spawn new session
@@ -258,5 +227,14 @@ export function createDaemonControlServer({
     return { status: 'stopping' };
   });
 
-  return app;
+  });
+  return { app, controlToken };
+}
+
+export async function startDaemonControlServer(options: Parameters<typeof createDaemonControlServer>[0]) {
+  const { app, controlToken } = createDaemonControlServer(options);
+  const address = await app.listen({ port: 0, host: '127.0.0.1' });
+  const port = Number(new URL(address).port);
+  logger.debug(`[CONTROL SERVER] Started on port ${port}`);
+  return { port, controlToken, stop: () => app.close() };
 }

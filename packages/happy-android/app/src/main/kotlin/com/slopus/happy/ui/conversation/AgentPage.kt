@@ -1,6 +1,5 @@
 package com.slopus.happy.ui.conversation
 
-import android.text.format.DateFormat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -14,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -30,8 +30,6 @@ import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicText
-import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import com.slopus.happy.ui.components.PageProgressIndicator as CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -52,11 +50,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -65,19 +63,20 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.slopus.happy.R
 import com.slopus.happy.agent.AgentFamily
 import com.slopus.happy.agent.AgentFeedRow
 import com.slopus.happy.agent.ConversationKind
+import com.slopus.happy.agent.HappyShareRole
 import com.slopus.happy.connection.TransportResponse
+import com.slopus.happy.artifacts.formatDuration
 import com.slopus.happy.conversation.AgentChild
 import com.slopus.happy.conversation.InlinePicture
+import com.slopus.happy.conversation.KeptMedia
 import com.slopus.happy.conversation.AgentDetail
 import com.slopus.happy.conversation.ConversationViewing
 import com.slopus.happy.conversation.ContextUsage
@@ -100,40 +99,44 @@ import com.slopus.happy.ui.components.Screen
 import com.slopus.happy.ui.components.ShimmerSpec
 import com.slopus.happy.ui.components.ShimmerText
 import com.slopus.happy.ui.components.StackHeader
+import com.slopus.happy.ui.components.ProfileHeader
+import com.slopus.happy.ui.components.ProfileHeaderSpec
+import com.slopus.happy.ui.components.ProfileHeaderTags
+import com.slopus.happy.ui.components.ProfileTile
+import com.slopus.happy.ui.components.ProfilePlaceholder
+import com.slopus.happy.ui.components.profileStartedText
 import com.slopus.happy.ui.components.avatar.PlaceholderAvatar
 import com.slopus.happy.ui.components.barInsetTop
 import com.slopus.happy.ui.components.hairline
 import com.slopus.happy.ui.components.rememberReduceMotion
 import com.slopus.happy.ui.components.rememberThumbHash
-import com.slopus.happy.ui.components.shimmer
 import com.slopus.happy.ui.connection.AgentHomeSpec
+import com.slopus.happy.ui.connection.BarIconButton
 import com.slopus.happy.ui.connection.ConversationMark
 import com.slopus.happy.ui.connection.RowTile
+import com.slopus.happy.ui.home.copyToClipboard
 import com.slopus.happy.ui.layout.ContentTokens
 import com.slopus.happy.ui.layout.LocalWindowLayout
 import com.slopus.happy.ui.layout.contentMaxWidth
 import com.slopus.happy.ui.theme.HappyTheme
 import com.slopus.happy.ui.theme.happyTextStyle
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.Date
 
 object AgentPageTags {
     const val SCREEN = "agentPage.screen"
     const val SCROLL = "agentPage.scroll"
     const val ERROR = "agentPage.error"
-    const val MARK = "agentPage.mark"
-    const val NAME = "agentPage.name"
-    const val SUBTITLE = "agentPage.subtitle"
+    const val COPY_LINK = "agentPage.copyLink"
+    const val MARK = ProfileHeaderTags.AVATAR
+    const val NAME = ProfileHeaderTags.NAME
+    const val SUBTITLE = ProfileHeaderTags.SUBTITLE
     /** Every section's heading: Family, Media, Links, Activity, Details. */
     const val HEADING = "agentPage.heading"
     const val FAMILY = "agentPage.family"
     const val FAMILY_ROW = "agentPage.family.row"
     const val TILES = "agentPage.tiles"
-    const val TILE = "agentPage.tile"
+    const val TILE = ProfileHeaderTags.TILE
     /** A value not known yet: a shimmering bar in its place. */
-    const val PLACEHOLDER = "agentPage.placeholder"
+    const val PLACEHOLDER = ProfileHeaderTags.PLACEHOLDER
     const val MEDIA = "agentPage.media"
     const val MEDIA_CELL = "agentPage.media.cell"
     const val MEDIA_MORE = "agentPage.media.more"
@@ -144,8 +147,15 @@ object AgentPageTags {
     const val COMPLETED = "agentPage.completed"
     const val COMPLETED_TOGGLE = "agentPage.completed.toggle"
     const val ACTIVITY_ROW = "agentPage.activity.row"
+    /** The chat's controls under the tiles: its permission mode. */
+    const val CONTROLS = "agentPage.controls"
+    const val PERMISSION = "agentPage.controls.permission"
+    /** An editable bot's settings, under the tiles. */
+    const val BOT_SETTINGS = "agentPage.botSettings"
     const val DETAILS = "agentPage.details"
     const val DETAILS_ROW = "agentPage.details.row"
+    const val CHANGES = "agentPage.details.changes"
+    const val FILES = "agentPage.details.files"
 }
 
 /**
@@ -157,22 +167,22 @@ object AgentPageTags {
  * heading (13/18, capitals) 16 in over its card with 8 under it.
  */
 object AgentPageSpec {
-    val top = 12.dp
-    val mark = 88.dp
+    val top = ProfileHeaderSpec.top
+    val mark = ProfileHeaderSpec.mark
     /** iOS rounds a picture's or placeholder's corners at 0.22 of its side. */
     val markRadius = 19.dp
-    val nameGap = 14.dp
-    val subtitleGap = 2.dp
-    val textSide = 24.dp
+    val nameGap = ProfileHeaderSpec.nameGap
+    val subtitleGap = ProfileHeaderSpec.subtitleGap
+    val textSide = ProfileHeaderSpec.textSide
     val side = ContentTokens.inset
     val radius = 26.dp
     val cardGap = 24.dp
-    val tilesTop = 24.dp
-    val tileGap = 10.dp
-    val tileHeight = 80.dp
-    val tileRadius = 22.dp
-    val tileInset = 16.dp
-    val valueTop = 14.dp
+    val tilesTop = ProfileHeaderSpec.tilesTop
+    val tileGap = ProfileHeaderSpec.tileGap
+    val tileHeight = ProfileHeaderSpec.tileHeight
+    val tileRadius = ProfileHeaderSpec.tileRadius
+    val tileInset = ProfileHeaderSpec.tileInset
+    val valueTop = ProfileHeaderSpec.valueTop
     val headingInset = 16.dp
     val headingGap = 8.dp
     /** Telegram's shared media: three to a row, square, 2 apart. */
@@ -196,11 +206,11 @@ object AgentPageSpec {
     val trailing = 16.dp
     val bottom = 32.dp
 
-    val name = happyTextStyle(fontSize = 28, lineHeight = 34, weight = FontWeight.Medium)
-    val subtitle = happyTextStyle(fontSize = 17, lineHeight = 22)
+    val name = ProfileHeaderSpec.name
+    val subtitle = ProfileHeaderSpec.subtitle
     val heading = happyTextStyle(fontSize = 13, lineHeight = 18)
-    val value = happyTextStyle(fontSize = 24, lineHeight = 30, weight = FontWeight.SemiBold)
-    val label = happyTextStyle(fontSize = 13, lineHeight = 18)
+    val value = ProfileHeaderSpec.value
+    val label = ProfileHeaderSpec.label
     val title = happyTextStyle(fontSize = 17, lineHeight = 22)
     val meta = happyTextStyle(fontSize = 13, lineHeight = 18)
     val fileName = happyTextStyle(fontSize = 12, lineHeight = 15)
@@ -247,6 +257,14 @@ data class AgentPageState(
     val project: String? = null,
     val workspace: String? = null,
     val parent: AgentPageParent? = null,
+    /** The workspace it works in, whose Git changes it opens; null where it has none known. */
+    val workspaceId: String? = null,
+    /** That workspace's changed lines, as home's row counts them. */
+    val lineChanges: com.slopus.happy.agent.WorkspaceLineChanges? = null,
+    /** The mode of the chat this page was opened over, whose permission mode it shows and picks; null opened from anywhere else. */
+    val chatMode: Mode? = null,
+    /** It is a bot the person may change (its `editable`): a row opens its settings. */
+    val botSettings: Boolean = false,
 )
 
 class AgentPageActions(
@@ -258,6 +276,23 @@ class AgentPageActions(
     val loadMedia: suspend (MediaRef) -> ByteArray = { throw IllegalStateException() },
     /** One byte range of a presented recording, so it streams; null where ranges can't be asked for. */
     val loadMediaRange: (suspend (MediaRef, LongRange) -> TransportResponse)? = null,
+    /** The connection's media kept on this phone, which the grid reads through and rings over, as the chat does. */
+    val kept: KeptMedia? = null,
+    /** The workspace's changes against its base ([WorkspaceChangesRoute]). */
+    val onOpenChanges: (String) -> Unit = {},
+    /** The workspace's folder ([com.slopus.happy.ui.files.WorkspaceFilesRoute]). */
+    val onOpenFiles: (String) -> Unit = {},
+    /** A permission mode picked here, sent through the chat beneath as its header's menu sends it. */
+    val onModeChange: (Mode) -> Unit = {},
+    /**
+     * The agent's share link (`https://link.happy.page/#1/<instanceId>/agents/<id>?as=<kind>`,
+     * [com.slopus.happy.agent.HappyShareLinks]), for the bar's Copy link to
+     * task, bot… (iOS `CopyLinkItem`, desktop 5a4c075c); null where the
+     * daemon reports no instance id.
+     */
+    val link: String? = null,
+    /** The bot's settings ([com.slopus.happy.ui.bots.BotSettingsRoute]), where [AgentPageState.botSettings]. */
+    val onOpenBotSettings: () -> Unit = {},
 )
 
 /**
@@ -274,8 +309,9 @@ class AgentPageActions(
  * recordings and files three to a row, square, 2 apart, opening the
  * viewer or the phone's app; then the links written in it), each "Show
  * more" reading further back; desktop's Activity (children at work and
- * terminals running, then the settled children under a fold); and its
- * details (provider, permission mode, context, project, workspace, the
+ * terminals running, then the settled children under a fold); opened
+ * over its chat, that chat's permission mode under the tiles (iOS
+ * da5fda505); an editable bot's settings row; and its details (provider, permission mode, context, project, workspace, the
  * agent that started it, its ID). A section with nothing in it isn't drawn.
  * While a value is read it shimmers in its place. Every row of a family or
  * activity opens its conversation.
@@ -295,7 +331,18 @@ fun AgentPageScreen(state: AgentPageState, actions: AgentPageActions, now: Long 
                 title = name.orEmpty(),
                 onBack = actions.onBack,
                 titleAlpha = { ((scroll.value - nameTop) / nameHeight).coerceIn(0f, 1f) },
-            )
+            ) {
+                actions.link?.let { link ->
+                    val context = LocalContext.current
+                    val haptics = LocalHapticFeedback.current
+                    BarIconButton(
+                        Ionicon.LinkOutline,
+                        copyLinkLabel(state.kind),
+                        { if (copyToClipboard(context, link)) haptics.performHapticFeedback(HapticFeedbackType.Confirm) },
+                        Modifier.testTag(AgentPageTags.COPY_LINK),
+                    )
+                }
+            }
         },
         modifier = Modifier.testTag(AgentPageTags.SCREEN),
     ) {
@@ -329,6 +376,14 @@ private fun Page(state: AgentPageState, name: String?, actions: AgentPageActions
     }
     Tiles(state, now)
     Spacer(Modifier.height(AgentPageSpec.cardGap))
+    if (state.botSettings) {
+        BotSettingsCard(actions.onOpenBotSettings)
+        Spacer(Modifier.height(AgentPageSpec.cardGap))
+    }
+    state.chatMode?.let {
+        Controls(it, actions)
+        Spacer(Modifier.height(AgentPageSpec.cardGap))
+    }
     SharedSections(state, actions)
     state.detail?.let { Activity(it, now, actions) }
     Details(state, actions)
@@ -338,53 +393,16 @@ private fun Page(state: AgentPageState, name: String?, actions: AgentPageActions
 /** The mark, the name and the kind line, centred. */
 @Composable
 private fun Hero(state: AgentPageState, name: String?) {
-    val colors = HappyTheme.colors
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Spacer(Modifier.height(AgentPageSpec.top))
-        Box(Modifier.size(AgentPageSpec.mark).testTag(AgentPageTags.MARK)) {
-            val row = state.row
-            if (row != null) ConversationMark(row, AgentPageSpec.mark, AgentPageSpec.markRadius)
-            else PlaceholderAvatar(state.agentId, AgentPageSpec.mark, shape = RoundedCornerShape(AgentPageSpec.markRadius))
-        }
-        Spacer(Modifier.height(AgentPageSpec.nameGap))
-        val nameLine = with(LocalDensity.current) { AgentPageSpec.name.lineHeight.toDp() }
-        Box(
-            Modifier
-                .padding(horizontal = AgentPageSpec.textSide)
-                .heightIn(min = nameLine)
-                .testTag(AgentPageTags.NAME),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (name != null) {
-                Text(
-                    name,
-                    style = AgentPageSpec.name,
-                    color = colors.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.semantics { heading() },
-                )
-            } else {
-                Placeholder(Modifier.width(180.dp).height(26.dp))
-            }
-        }
-        Spacer(Modifier.height(AgentPageSpec.subtitleGap))
-        val kind = state.kind?.let { kindName(it) }
-        val doing = when {
-            state.awaitingAnswer -> stringResource(R.string.agent_page_awaiting_answer)
-            state.working -> stringResource(R.string.conversation_status_working)
-            else -> null
-        }
-        Text(
-            listOfNotNull(kind, doing).joinToString(" · "),
-            style = AgentPageSpec.subtitle,
-            color = colors.textSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.padding(horizontal = AgentPageSpec.textSide).fillMaxWidth().testTag(AgentPageTags.SUBTITLE),
-        )
+    val kind = state.kind?.let { kindName(it) }
+    val doing = when {
+        state.awaitingAnswer -> stringResource(R.string.agent_page_awaiting_answer)
+        state.working -> stringResource(R.string.conversation_status_working)
+        else -> null
+    }
+    ProfileHeader(name, listOfNotNull(kind, doing).joinToString(" · ")) {
+        val row = state.row
+        if (row != null) ConversationMark(row, ProfileHeaderSpec.mark, AgentPageSpec.markRadius)
+        else PlaceholderAvatar(state.agentId, ProfileHeaderSpec.mark, shape = RoundedCornerShape(AgentPageSpec.markRadius))
     }
 }
 
@@ -432,21 +450,6 @@ private fun Card(tag: String, content: @Composable ColumnScope.() -> Unit) {
     )
 }
 
-/** A value being read: a quiet bar with desktop's sheen through it (still with animations off). */
-@Composable
-private fun Placeholder(modifier: Modifier) {
-    val colors = HappyTheme.colors
-    val ground = colors.surfaceHighest
-    val still = rememberReduceMotion()
-    Box(
-        modifier
-            .testTag(AgentPageTags.PLACEHOLDER)
-            .clip(RoundedCornerShape(6.dp))
-            .background(ground)
-            .then(if (still) Modifier else Modifier.shimmer(lerp(ground, if (colors.dark) Color.White else Color.Black, 0.06f))),
-    )
-}
-
 /** One row of the family: home's row, its own highlighted; a tap opens that conversation. */
 @Composable
 private fun FamilyRow(member: AgentFamily.Member, last: Boolean, actions: AgentPageActions) {
@@ -485,7 +488,7 @@ private fun FamilyRow(member: AgentFamily.Member, last: Boolean, actions: AgentP
 }
 
 @Composable
-private fun androidx.compose.foundation.layout.BoxScope.Divider(start: Dp) {
+private fun BoxScope.Divider(start: Dp) {
     Box(
         Modifier
             .align(Alignment.BottomStart)
@@ -512,7 +515,7 @@ private fun Tiles(state: AgentPageState, now: Long) {
     val tiles = buildList {
         add((state.modelName ?: mode?.modelId ?: none.takeUnless { reading }) to stringResource(R.string.conversation_details_model))
         add((mode?.effort?.let(ModeOptions::effortDisplayName) ?: none.takeUnless { reading }) to stringResource(R.string.conversation_details_effort))
-        add((created?.let { startedText(it, now) } ?: none.takeUnless { reading }) to stringResource(R.string.agent_page_started))
+        add((created?.let { profileStartedText(it, now) } ?: none.takeUnless { reading }) to stringResource(R.string.agent_page_started))
         if (tokens != null) add(DetailFormat.tokens(tokens) to stringResource(R.string.usage_tokens))
     }
     Column(
@@ -521,57 +524,9 @@ private fun Tiles(state: AgentPageState, now: Long) {
     ) {
         tiles.chunked(2).forEach { pair ->
             Row(horizontalArrangement = Arrangement.spacedBy(AgentPageSpec.tileGap)) {
-                pair.forEach { (value, label) -> Tile(value, label, Modifier.weight(1f)) }
+                pair.forEach { (value, label) -> ProfileTile(value, label, Modifier.weight(1f)) }
             }
         }
-    }
-}
-
-/** One number: large (24/30 semibold, shrinking to fit), over what it counts (13/18). */
-@Composable
-private fun Tile(value: String?, label: String, modifier: Modifier) {
-    val colors = HappyTheme.colors
-    Column(
-        modifier
-            .testTag(AgentPageTags.TILE)
-            .heightIn(min = AgentPageSpec.tileHeight)
-            .clip(RoundedCornerShape(AgentPageSpec.tileRadius))
-            .background(colors.surface)
-            .semantics(mergeDescendants = true) {}
-            .padding(start = AgentPageSpec.tileInset, end = AgentPageSpec.tileInset, top = AgentPageSpec.valueTop, bottom = 4.dp),
-    ) {
-        val line = with(LocalDensity.current) { AgentPageSpec.value.lineHeight.toDp() }
-        Box(Modifier.fillMaxWidth().heightIn(min = line), contentAlignment = Alignment.CenterStart) {
-            if (value != null) {
-                BasicText(
-                    value,
-                    style = AgentPageSpec.value.copy(color = colors.text),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    autoSize = TextAutoSize.StepBased(minFontSize = 14.sp, maxFontSize = AgentPageSpec.value.fontSize),
-                )
-            } else {
-                Placeholder(Modifier.width(72.dp).height(20.dp))
-            }
-        }
-        Text(label, style = AgentPageSpec.label, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-}
-
-@Composable
-private fun startedText(since: Long, now: Long): String {
-    val context = LocalContext.current
-    val locale = LocalConfiguration.current.locales[0]
-    val zone = ZoneId.systemDefault()
-    val date = Instant.ofEpochMilli(since).atZone(zone)
-    fun pattern(skeleton: String) = DateTimeFormatter.ofPattern(DateFormat.getBestDateTimePattern(locale, skeleton), locale)
-    val time = DateFormat.getTimeFormat(context).format(Date(since))
-    return when (DetailFormat.started(since, now, zone)) {
-        DetailFormat.Started.Today -> stringResource(R.string.agent_page_started_today, time)
-        DetailFormat.Started.Yesterday -> stringResource(R.string.agent_page_started_yesterday, time)
-        DetailFormat.Started.Weekday -> date.format(pattern("EEEjmm"))
-        DetailFormat.Started.ThisYear -> date.format(pattern("MMMd"))
-        DetailFormat.Started.Date -> date.format(pattern("yMMMd"))
     }
 }
 
@@ -598,28 +553,39 @@ private fun SharedSections(state: AgentPageState, actions: AgentPageActions) {
     var linksLimit by rememberSaveable { mutableIntStateOf(AgentPageSpec.LINKS_PAGE) }
     LaunchedEffect(mediaLimit, linksLimit) { actions.onWant(mediaLimit + 1, linksLimit + 1) }
     val shared = state.shared
-    val store = rememberConversationMediaStore(actions.loadMedia, actions.loadMediaRange)
+    val store = rememberConversationMediaStore(actions.loadMedia, actions.loadMediaRange, actions.kept)
     val opener = rememberMediaOpener()
+    // A recording plays once its first range is here, its tile spinning till then.
+    val videos = rememberVideoOpening(store::video)
     var viewing by remember { mutableStateOf<Int?>(null) }
     val media = shared.media.take(mediaLimit)
     if (media.isNotEmpty() || (state.sharedReading && shared.isEmpty)) {
         Section(stringResource(R.string.agent_page_media)) {
             Card(AgentPageTags.MEDIA) {
                 if (media.isEmpty()) {
-                    MediaGrid(AgentPageSpec.MEDIA_COLUMNS) { Placeholder(Modifier.fillMaxSize()) }
+                    MediaGrid(AgentPageSpec.MEDIA_COLUMNS) { ProfilePlaceholder(Modifier.fillMaxSize()) }
                 } else {
                     val visual = remember(shared.media) { shared.media.filter { it.isVisual } }
                     MediaGrid(media.size) { index ->
                         val one = media[index]
-                        MediaCell(one, store, opener) {
+                        MediaCell(one, store, opener, starting = videos.isStarting(one.key)) {
                             when (one) {
-                                is SharedMedia.Presented -> if (!one.ref.item.isVisual) {
-                                    opener.open(one.ref.key, one.ref.item) { actions.loadMedia(one.ref) }
-                                    return@MediaCell
+                                is SharedMedia.Presented -> {
+                                    if (!one.ref.item.isVisual) {
+                                        opener.open(one.ref.key, one.ref.item, inApp = true) { store.file(one.ref) }
+                                        return@MediaCell
+                                    }
+                                    // A picture not here yet is read first, as a tap on its ring does.
+                                    val kept = store.kept
+                                    if (kept != null && !one.isVideo && kept.phase(one.ref)?.isComplete != true) {
+                                        kept.toggle(one.ref)
+                                        return@MediaCell
+                                    }
                                 }
                                 is SharedMedia.Picture -> Unit
                             }
-                            viewing = visual.indexOfFirst { it.key == one.key }.takeIf { it >= 0 }
+                            val at = visual.indexOfFirst { it.key == one.key }.takeIf { it >= 0 }
+                            if (one is SharedMedia.Presented && one.isVideo) videos.open(one.key, one.ref) { viewing = at } else viewing = at
                         }
                     }
                     if (shared.media.size > mediaLimit || state.sharedMore) {
@@ -640,6 +606,7 @@ private fun SharedSections(state: AgentPageState, actions: AgentPageActions) {
         }
     }
     viewing?.let { index -> SharedViewer(shared.media.filter { it.isVisual }, index, store) { viewing = null } }
+    MediaPreview(opener)
 }
 
 /** [count] squares, three to a row and 2 apart, the last column ending on the card's edge. */
@@ -663,7 +630,7 @@ private fun MediaGrid(count: Int, cell: @Composable (Int) -> Unit) {
  * it lands. A file being opened shows a spinner, and why it couldn't open.
  */
 @Composable
-private fun MediaCell(media: SharedMedia, store: ConversationMediaStore, opener: MediaOpener, onClick: () -> Unit) {
+private fun MediaCell(media: SharedMedia, store: ConversationMediaStore, opener: MediaOpener, starting: Boolean = false, onClick: () -> Unit) {
     val colors = HappyTheme.colors
     val pictureLabel = stringResource(R.string.conversation_picture)
     val videoLabel = stringResource(R.string.artifact_video)
@@ -674,6 +641,7 @@ private fun MediaCell(media: SharedMedia, store: ConversationMediaStore, opener:
     Box(
         Modifier
             .fillMaxSize()
+            .then(if (media.isVisual) Modifier.viewerOrigin(media.key) else Modifier)
             .testTag(AgentPageTags.MEDIA_CELL)
             .background(colors.surfacePressed)
             .clickable(role = Role.Button, onClick = onClick)
@@ -685,13 +653,14 @@ private fun MediaCell(media: SharedMedia, store: ConversationMediaStore, opener:
                 val bytes = remember(media.key) { InlinePicture.of(media.image).bytes }
                 RemoteImage(model = bytes, contentDescription = null, cacheKey = media.key, modifier = Modifier.fillMaxSize())
             }
-            is SharedMedia.Presented -> PresentedCell(media.ref, media.key, store, opener)
+            is SharedMedia.Presented -> PresentedCell(media.ref, media.key, store, opener, starting, onClick)
         }
     }
 }
 
+/** A presented item's square; kept, it reads, rings and plays as the chat's tile does (iOS `SharedMediaCell`). */
 @Composable
-private fun PresentedCell(ref: MediaRef, key: String, store: ConversationMediaStore, opener: MediaOpener) {
+private fun BoxScope.PresentedCell(ref: MediaRef, key: String, store: ConversationMediaStore, opener: MediaOpener, starting: Boolean, onPlay: () -> Unit) {
     val colors = HappyTheme.colors
     val item = ref.item
     when {
@@ -702,12 +671,21 @@ private fun PresentedCell(ref: MediaRef, key: String, store: ConversationMediaSt
             val still = remember(poster) { poster?.frame?.asImageBitmap() }
             val placeholder = rememberThumbHash(item.thumbhash)
             (still ?: placeholder)?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
-            Box(Modifier.size(AgentPageSpec.playSize).clip(CircleShape).background(PlayFill), contentAlignment = Alignment.Center) {
-                androidx.compose.material3.Icon(MaterialSymbols.PlayArrow, null, tint = PlayGlyph, modifier = Modifier.size(18.dp))
+            val kept = store.kept
+            if (kept != null) {
+                DownloadStatus(ref, kept, video = true, duration = poster?.seconds?.let(::formatDuration), starting = starting, onPlay = onPlay)
+            } else {
+                Box(Modifier.size(AgentPageSpec.playSize).clip(CircleShape).background(PlayFill), contentAlignment = Alignment.Center) {
+                    androidx.compose.material3.Icon(MaterialSymbols.PlayArrow, null, tint = PlayGlyph, modifier = Modifier.size(18.dp))
+                }
             }
         }
         item.isVisual -> {
-            val bytes by produceState<ByteArray?>(null, ref.key) {
+            // Read again once it is here, where it waited for a tap.
+            val kept = store.kept
+            val here = kept?.phase(ref)?.isComplete == true
+            val bytes by produceState<ByteArray?>(null, ref.key, here) {
+                if (value != null) return@produceState
                 value = try {
                     store.bytes(ref)
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -723,6 +701,7 @@ private fun PresentedCell(ref: MediaRef, key: String, store: ConversationMediaSt
                 placeholder = rememberThumbHash(item.thumbhash),
                 modifier = Modifier.fillMaxSize(),
             )
+            if (kept != null) DownloadStatus(ref, kept, video = false)
         }
         else -> {
             val opening = opener.state(ref.key)
@@ -770,7 +749,7 @@ private fun SharedViewer(visual: List<SharedMedia>, index: Int, store: Conversat
         }
     }
     val source = remember(entries, store) { ConversationViewerSource(entries, store) }
-    PictureViewer(remember(entries) { entries.map { it.item } }, index, source, onClose)
+    PictureViewer(remember(entries) { entries.map { it.item } }, index, source, onClose = onClose)
 }
 
 /** "Show more", a settings row in the link colour. */
@@ -976,10 +955,26 @@ private fun Details(state: AgentPageState, actions: AgentPageActions) {
     val mode = state.detail?.mode ?: state.mode
     val rows = buildList<@Composable (Boolean) -> Unit> {
         (state.providerName ?: mode?.providerId)?.let { add { last -> DetailRow(stringResource(R.string.agent_page_provider), it, last) } }
-        mode?.let { add { last -> DetailRow(stringResource(R.string.conversation_details_permission_mode), permissionName(it.permissionMode), last) } }
+        // Over its chat the controls card shows it, and picks it.
+        mode?.takeIf { state.chatMode == null }?.let { add { last -> DetailRow(stringResource(R.string.conversation_details_permission_mode), permissionName(it.permissionMode), last) } }
         state.detail?.context?.let { add { last -> DetailRow(stringResource(R.string.agent_page_context), contextText(it), last) } }
         state.project?.let { add { last -> DetailRow(stringResource(R.string.home_dock_picker_project), it, last) } }
         state.workspace?.let { add { last -> DetailRow(stringResource(R.string.home_dock_picker_workspace), it, last) } }
+        state.workspaceId?.let { id ->
+            add { last ->
+                DetailRow(
+                    stringResource(R.string.files_changes),
+                    changesText(state.lineChanges),
+                    last,
+                    chevron = true,
+                    onClick = { actions.onOpenChanges(id) },
+                    tag = AgentPageTags.CHANGES,
+                )
+            }
+            add { last ->
+                DetailRow(stringResource(R.string.common_files), "", last, chevron = true, onClick = { actions.onOpenFiles(id) }, tag = AgentPageTags.FILES)
+            }
+        }
         state.parent?.let { parent ->
             add { last ->
                 DetailRow(
@@ -998,21 +993,98 @@ private fun Details(state: AgentPageState, actions: AgentPageActions) {
     }
 }
 
+/**
+ * The chat's controls as Settings' rows (iOS's `SessionDetailLayout`
+ * controls card): its permission mode, the current one as the value. A tap
+ * opens the modes from the row, the current one ticked, as the chat's
+ * header menu lists them; a pick goes through the chat.
+ */
+@Composable
+private fun Controls(mode: Mode, actions: AgentPageActions) {
+    val colors = HappyTheme.colors
+    var open by rememberSaveable { mutableStateOf(false) }
+    val title = stringResource(R.string.conversation_details_permission_mode)
+    Card(AgentPageTags.CONTROLS) {
+        Box {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = AgentPageSpec.row)
+                    .clickable(role = Role.Button) { open = true }
+                    .testTag(AgentPageTags.PERMISSION)
+                    .padding(end = AgentPageSpec.trailing),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.width(AgentPageSpec.textX), contentAlignment = Alignment.Center) { GlyphTile(Ionicon.ShieldCheckmarkOutline, RowTile.Blue) }
+                Text(title, style = AgentPageSpec.title, color = colors.text, maxLines = 1, modifier = Modifier.padding(end = 12.dp))
+                Text(
+                    permissionName(mode.permissionMode),
+                    style = AgentPageSpec.title,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            ConversationModePicker(
+                open = if (open) ModePicker.Permission else null,
+                onClose = { open = false },
+                catalog = null,
+                mode = mode,
+                onModeChange = actions.onModeChange,
+                anchorCenterY = 0,
+                belowAnchor = true,
+            )
+        }
+    }
+}
+
+/** One row, as [Controls]' is, opening an editable bot's settings: its name, picture and instructions. */
+@Composable
+private fun BotSettingsCard(onClick: () -> Unit) {
+    val colors = HappyTheme.colors
+    Card(AgentPageTags.BOT_SETTINGS) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = AgentPageSpec.row)
+                .clickable(role = Role.Button, onClick = onClick)
+                .padding(end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.width(AgentPageSpec.textX), contentAlignment = Alignment.Center) { GlyphTile(Ionicon.CreateOutline, RowTile.Purple) }
+            Text(stringResource(R.string.bot_settings_title), style = AgentPageSpec.title, color = colors.text, maxLines = 1, modifier = Modifier.weight(1f))
+            Icon(Ionicon.ChevronForward, 18.dp, colors.textSecondary, Modifier.padding(start = 6.dp))
+        }
+    }
+}
+
 @Composable
 private fun contextText(context: ContextUsage): String {
     val used = DetailFormat.tokens(context.tokens)
     return context.window?.let { stringResource(R.string.agent_page_context_value, used, DetailFormat.tokens(it)) } ?: used
 }
 
+/** A workspace's changed lines as home's row counts them ("+12 −3"); nothing when it has none to show. */
+internal fun changesText(changes: com.slopus.happy.agent.WorkspaceLineChanges?): String {
+    if (changes == null || !changes.visible) return ""
+    return listOfNotNull(
+        if (!changes.countsExact) "≈" else null,
+        if (changes.insertions > 0) "+${com.slopus.happy.model.compactCount(changes.insertions)}" else null,
+        if (changes.deletions > 0) "\u2212${com.slopus.happy.model.compactCount(changes.deletions)}" else null,
+    ).joinToString(" ")
+}
+
 /** A detail: its name, then its value at the end (secondary, one line), 52 high. */
 @Composable
-private fun DetailRow(title: String, value: String, last: Boolean, chevron: Boolean = false, onClick: (() -> Unit)? = null) {
+private fun DetailRow(title: String, value: String, last: Boolean, chevron: Boolean = false, onClick: (() -> Unit)? = null, tag: String = AgentPageTags.DETAILS_ROW) {
     val colors = HappyTheme.colors
     Box(
         Modifier
             .fillMaxWidth()
             .heightIn(min = AgentPageSpec.row)
-            .testTag(AgentPageTags.DETAILS_ROW)
+            .testTag(tag)
             .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier.semantics(mergeDescendants = true) {}),
     ) {
         Row(
@@ -1034,6 +1106,28 @@ private fun DetailRow(title: String, value: String, last: Boolean, chevron: Bool
         if (!last) Divider(AgentPageSpec.plainTextX)
     }
 }
+
+/** What an agent's share link says it is. */
+internal fun AgentKind.shareRole(): HappyShareRole = when (this) {
+    AgentKind.Bot -> HappyShareRole.Bot
+    AgentKind.Task -> HappyShareRole.Task
+    AgentKind.Subtask -> HappyShareRole.Subtask
+    AgentKind.Subagent -> HappyShareRole.Subagent
+    AgentKind.Conversation -> HappyShareRole.Session
+}
+
+/** Copy link to task, bot, subtask, subagent or session, as desktop names it; plain Copy link while the kind is still read. */
+@Composable
+internal fun copyLinkLabel(kind: AgentKind?): String = stringResource(
+    when (kind) {
+        AgentKind.Bot -> R.string.share_link_copy_bot
+        AgentKind.Task -> R.string.share_link_copy_task
+        AgentKind.Subtask -> R.string.share_link_copy_subtask
+        AgentKind.Subagent -> R.string.share_link_copy_subagent
+        AgentKind.Conversation -> R.string.share_link_copy_session
+        null -> R.string.link_menu_copy
+    },
+)
 
 /** What home's kind of row says the agent is, else what the agent itself says. */
 internal fun agentKind(row: AgentFeedRow.Conversation?, subtask: Boolean?, parentAgentId: String?): AgentKind? = when (row?.kind) {

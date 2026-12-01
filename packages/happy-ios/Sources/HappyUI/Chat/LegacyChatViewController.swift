@@ -30,15 +30,16 @@ import UltraView
 /// `ApplyPipeline`). The main thread hands over what it decides (the width,
 /// what the reader opened) and applies only what changed. While a pass
 /// runs, newer snapshots merge into the next one.
-final class LegacyChatViewController: UIViewController, ChatListViewDelegate, ChatComposerDelegate, ComposeHosting {
+final class LegacyChatViewController: UIViewController, ChatListViewDelegate, ChatComposerDelegate, ComposeHosting, KeyboardPushed {
     private let context: AppContext
     private let account: AccountSession
     /// Read by `AppCoordinator` to skip reopening the chat a tapped
-    /// notification names when it is already on top.
-    let sessionId: String
+    /// notification names when it is already on top. The tab on screen: a
+    /// tab switch shows another in place (`switchChat`).
+    private(set) var sessionId: String
     /// The session the screen shows: `sessionId`, or for a `pending-chat:`
     /// screen the session it became once the machine answered. The route
-    /// keeps the stand-in's id for the screen's whole life.
+    /// keeps the stand-in's id for as long as its tab is shown.
     private(set) var chatId: String
     private lazy var services = Self.services(account: account, context: context, sessionId: sessionId)
 
@@ -68,6 +69,9 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
     /// The composer stays hidden until its draft is restored, its taps
     /// caught meanwhile (`ChatComposerReveal`).
     private lazy var composerReveal = ChatComposerReveal(composer: composer)
+    /// The composer of the tab just left, shown in the new one's place
+    /// until that one has its draft (`replaceComposer`).
+    private var retiringComposer: (any ChatComposerView)?
     /// The bars above the composer, top to bottom: how to bring back a
     /// session that has stopped, the goal, a request the chat can't show
     /// inline, what a Happy Agent session has running.
@@ -162,7 +166,9 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
     /// Derived from the account's newest home snapshot during the
     /// transition (`seed`), for the first observations to start from.
     private var seededSession: ChatSessionState?
-    private var seededCheckout: WorktreeCheckout??
+    /// The checkout the first observation of the chat the header speaks
+    /// for (`id`) starts from.
+    private var seededCheckout: (id: String, checkout: WorktreeCheckout??)?
     /// How often the store's record changed what the screen drew: none
     /// while it agrees with the seed.
     private(set) var sessionUpdates = 0
@@ -227,7 +233,10 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         // projection, checkout grouping, SQL, or composer is made on a tap.
         let home = account.homeFeed.latest
         let cached = home?.sessions.first { $0.id == sessionId }
-        navigationItem.title = cached?.title ?? Strings.Session.newChat
+        // Grouped by project the header names the chat's checkout from its
+        // first frame, never the chat, which its tab names.
+        let named = home.flatMap { AccountSettings($0.settings).sessionListGrouping == .project ? cached.flatMap(WorktreeCheckout.named) : nil }
+        navigationItem.title = named?.headerTitle(metadata: cached?.metadata, gitStatus: nil) ?? cached?.title ?? Strings.Session.newChat
         // The capsule is in the bar as the push starts, the name and status
         // on it, as the agent chat's is; nothing is measured to show it.
         sessionStatus = cached.map { SessionComposerView.headerStatus(record: $0, now: home?.presenceNow) }
@@ -236,8 +245,6 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         headerTitle = navigationItem.title ?? ""
         applyTitleAndStatus()
         navigationItem.titleView = header
-        // Compose too, so the bar never makes room for it later.
-        navigationItem.rightBarButtonItems = composeItems
         if ComposeChat.isComposeId(sessionId) {
             let compose = LegacyComposeStart(context: context, account: account)
             compose.host = self
@@ -245,6 +252,9 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
             composing = compose
             composeFocusOwed = true
         }
+        // Compose too, so the bar never makes room for it later; an empty
+        // compose chat has Back alone until its first send.
+        showHeader(animated: false)
     }
 
     private func makeComposer() -> any ChatComposerView {
@@ -260,7 +270,8 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
                     return try await compose.start(message)
                 },
                 controls: services.controls,
-                draftStorage: ComposeDraftStorage(drafts: compose.drafts)
+                draftStorage: ComposeDraftStorage(drafts: compose.drafts),
+                newSession: compose.composer
             ))
         }
         let pending = PendingChats.isPendingChatId(sessionId)
@@ -316,6 +327,15 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         if let compose = composing {
             composeTarget.machine.menu = compose.machineMenu()
             composeTarget.folder.menu = compose.folderMenu()
+            composeTarget.harness.menu = compose.harnessMenu()
+            composeTarget.harness.addAction(UIAction { [weak compose] _ in compose?.openHarnessHelp() }, for: .primaryActionTriggered)
+            composeTarget.onSessionKind = { [weak compose] in compose?.setKind($0) }
+            composeTarget.onBotName = { [weak compose] in compose?.setBotName($0) ?? $0 }
+            composeTarget.onReturn = { [weak self] in self?.composer.focus() }
+            compose.askName = { [weak self] reason in
+                guard let self, !composeTarget.isHidden, composeTarget.sessionKind == .bot else { return false }
+                return composeTarget.askName(reason)
+            }
             view.addSubview(composeTarget)
             #if DEBUG
             if ComposeTrace.isOn { composeTrace = ComposeTrace(self) }
@@ -445,7 +465,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
     private func startConstruction() {
         guard !constructionStarted else { return }
         constructionStarted = true
-        construction = ChatConstruction(steps: [
+        let installs: [() -> Void] = prebuilt ? [] : [
             { [weak self] in self?.installList() },
             { [weak self] in self?.installHeader() },
             { [weak self] in self?.installDock() },
@@ -453,6 +473,8 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
             { [weak self] in self?.installTabStrip() },
             { [weak self] in self?.installKeyboardTracker() },
             { [weak self] in self?.installComposer() },
+        ]
+        construction = ChatConstruction(steps: installs + [
             { [weak self] in self?.connectContent() },
         ], isCurrent: { [weak self] in
             guard let self else { return false }
@@ -499,7 +521,9 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         #if DEBUG
         composeTrace?.event("isAppearing restored=\(composer.isRestored)")
         #endif
-        takeComposeFocus()
+        // Pushed with the keyboard already coming (`KeyboardPush`), the
+        // composer takes it once the push is over, not inside it.
+        if !keyboardPushed { takeComposeFocus() }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -509,8 +533,8 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         #endif
         // In its window now, which a later layout may not follow.
         ultraKeyboard?.refresh()
-        VoiceCoordinator.shared.focus(account: account, sessionId: chatId)
         takeComposeFocus()
+        keyboardPushed = false
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -536,6 +560,8 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
             }
             ultraKeyboard = nil
             construction?.cancel()
+            listCoverLink?.invalidate()
+            listCoverLink = nil
             opening?.cancel()
             if contentInstalled { endChat() }
             pendingTask.task?.cancel()
@@ -589,7 +615,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
 
     /// Whether a change may animate: not before the screen's first frame.
     private var isShown: Bool {
-        contentInstalled && openingReport != nil && isViewLoaded && view.window != nil && transitionCoordinator == nil
+        contentInstalled && openingReport != nil && !switchHeld && isViewLoaded && view.window != nil && transitionCoordinator == nil
     }
 
     private static func services(account: AccountSession, context: AppContext, sessionId: String) -> ChatServices {
@@ -609,7 +635,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
     /// start from it and change nothing while the store agrees.
     private func seed(_ seed: ChatServices.Seed) {
         seededSession = seed.session
-        seededCheckout = .some(seed.checkout)
+        seededCheckout = (id: sessionId, checkout: .some(seed.checkout))
         // The header was set up before, unseeded: its checkout is observed
         // again, from the seed.
         checkoutObservation?.cancel()
@@ -753,8 +779,16 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        MessageLiftOverlay.putBack(from: self)
         if contentInstalled { keepStripOffset() }
         if ultraKeyboard?.isDriving == true { ultraKeyboard?.dismissImmediately() }
+        // A swipe back let go of: the dock rides the keyboard where it is,
+        // not where the swipe's notifications left it.
+        transitionCoordinator?.animate(alongsideTransition: nil) { [weak self] context in
+            guard context.isCancelled, let self, self.view.window != nil else { return }
+            self.ultraKeyboard?.resyncWithGuide()
+            self.view.setNeedsLayout()
+        }
         // Screens pushed from here, and the one under it, have their bar.
         if hidesHeader, navigationController?.topViewController !== self {
             navigationController?.setNavigationBarHidden(false, animated: animated)
@@ -772,7 +806,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         layoutScreen(keyboard: insetMotion)
         ultraKeyboard?.refresh()
         updatePermissionListMaxHeight()
-        if list.bounds.width != sentRowsView.width || list.traitCollection.textEnvironment != sentRowsView.text.environment {
+        if list.contentWidth != sentRowsView.width || list.traitCollection.textEnvironment != sentRowsView.text.environment {
             scheduleMeasure()
         }
     }
@@ -789,24 +823,32 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
     /// composer's, for the list to take its inset on.
     private func layoutScreen(keyboard: ChatUltraKeyboard.Change? = nil) {
         let size = view.bounds.size
-        let composerHeight = composer.composerHeight(fitting: size.width)
-        // Restored while answering: it shows in this frame.
+        let safeArea = LayoutInsets(view.safeAreaInsets)
+        // What reads keeps inside the safe area's sides (`LegacyChatScreenLayout`).
+        let band = safeArea.sides(of: size)
+        let composerHeight = composer.composerHeight(fitting: band.width)
+        // Restored while answering: it shows in this frame, in the place
+        // of the tab left's.
+        retireComposer()
         composerReveal.heightRead()
+        // Until then the tab left's keeps the dock as it was.
+        let shownComposer = retiringComposer ?? composer
         let screen = LegacyChatScreenLayout(.init(
             size: size,
-            safeArea: LayoutInsets(view.safeAreaInsets),
+            safeArea: safeArea,
             // The guide's top is the safe area's bottom while the keyboard
             // is down, and the layout never goes below that.
             keyboardTop: ultraKeyboard?.keyboardTop(guideTop: keyboardTracker.frame.minY) ?? keyboardTracker.frame.minY,
             accessories: dockBars.map { $0.inset ? .inset($0.measurable) : .fullWidth($0.measurable) },
-            composerHeight: composerHeight,
-            composerCardOffset: composer.cardOffset,
+            composerHeight: retiringComposer?.composerHeight(fitting: band.width) ?? composerHeight,
+            composerCardOffset: shownComposer.cardOffset,
             maxContentWidth: maxContentWidth,
             // TabletBranches: chatFloatingDock and chatInputPaddingH.
             docked: docksList,
             accessoryPaddingH: docksList ? TabletBranches.Metrics.tabletInputPaddingH : TabletBranches.Metrics.phoneInputPaddingH,
             hidesHeader: hidesHeader,
-            headerAccessory: tabStrip.isHidden ? 0 : WorktreeTabStripLayout.Metrics.height
+            headerAccessory: tabStrip.isHidden ? 0 : WorktreeTabStripLayout.Metrics.height,
+            keyboardMovesInset: ultraKeyboard != nil
         ))
         list.setLayoutFrame(screen.list)
         list.setEdgeInsets(newest: screen.newestEdgeInset, oldest: screen.oldestEdgeInset, keyboard: keyboard)
@@ -815,25 +857,33 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
             tabStrip.maxWidth = ContentWidth.headerMaxWidth
             tabStrip.setLayoutFrame(frame)
         }
-        if !cliWarning.isHidden, let label = cliWarning.label(width: size.width) {
-            cliWarning.place(CliWarningPillLayout(width: size.width, top: screen.headerBottom, label: label))
+        if !cliWarning.isHidden, let label = cliWarning.label(width: band.width) {
+            cliWarning.place(CliWarningPillLayout(width: size.width, sides: safeArea, top: screen.headerBottom, label: label))
         }
         // Loading the session and the deleted state take the whole screen;
         // an empty chat sits between the bar and the dock.
         placeholder.setLayoutFrame(dock.isHidden ? view.bounds : screen.placeholder)
         if composing != nil {
-            // Centred between the bar and the dock, which rides the
-            // keyboard: the panel moves with it, in the same pass.
+            // Centred between the bar and the dock where the tallest keyboard
+            // seen leaves it, so the keyboard coming or going moves nothing
+            // (Kirill).
             let area = screen.placeholder
             composeRoom = area
-            let layout = composeTarget.layout(width: size.width, top: area.minY, bottom: area.maxY)
-            composeTarget.place(layout)
-            composeTarget.isHidden = !layout.fits
+            let keyboardTop = ultraKeyboard?.keyboardTop(guideTop: keyboardTracker.frame.minY) ?? keyboardTracker.frame.minY
+            let reserve = KeyboardReserve.shared.hold(size.height - keyboardTop, height: size.height)
+            // The dock rests on the safe area's bottom with the keyboard down.
+            let dockFoot = min(keyboardTop, size.height - safeArea.bottom)
+            let bottom = NewWorkLayout.heldBottom(bottom: area.maxY, keyboardTop: dockFoot, height: size.height, reserve: reserve)
+            composeTarget.place(composeTarget.layout(width: size.width, sides: safeArea, top: area.minY, bottom: bottom))
         }
-        header.maxWidth = ChatTitleLayout.maxWidth(barWidth: size.width)
+        header.maxWidth = ChatTitleLayout.maxWidth(barWidth: band.width)
         dock.setLayoutFrame(screen.dock)
         for (bar, frame) in zip(dockBars, screen.accessories) { bar.view.setLayoutFrame(frame) }
-        composer.setLayoutFrame(screen.composer)
+        shownComposer.setLayoutFrame(screen.composer)
+        if shownComposer !== composer {
+            // Measured where it will be, out of sight.
+            composer.setLayoutFrame(CGRect(origin: screen.composer.origin, size: CGSize(width: screen.composer.width, height: composerHeight)))
+        }
         composerReveal.layout(composerFrame: screen.composer)
         scrollButton.setLayoutFrame(screen.scrollButton)
         scrim.setLayoutFrame(screen.scrim)
@@ -841,16 +891,17 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         if let strip = screen.statusBarShadow { statusBarStrip.setLayoutFrame(strip) }
     }
 
-    /// One `ChatUltraKeyboard` for the list under the floating dock, none
-    /// otherwise.
+    /// One `ChatUltraKeyboard` for the chat's list in every layout.
     ///
-    /// Docked (a tablet, a phone on its side) the list's own frame ends at
-    /// the dock and changes height with the keyboard. UltraView has no
-    /// public way yet to carry a list's frame or clip on its viewport
-    /// motion, so there the keyboard layout guide moves the screen.
+    /// Under an iPad's dock, the
+    /// keyboard moves the list's newest inset instead of its frame, which
+    /// UltraView can't carry on its viewport motion, and a backdrop under
+    /// the dock covers the rows the list now runs under it
+    /// (`LegacyChatScreenLayout`'s `keyboardMovesInset`). UltraView chooses
+    /// whether to drive this keyboard or keep the system's fallback.
     private func updateUltraKeyboard() {
         // A layout after the chat has left its navigation makes none.
-        let current = floatingDock && parent != nil ? list.ultra.list : nil
+        let current = parent != nil ? list.ultra.list : nil
         if let keyboard = ultraKeyboard, current != nil, keyboard.list === current { return }
         if let old = ultraKeyboard {
             // Its list may already be off screen: it keeps it for this.
@@ -868,6 +919,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
                 }
             )
         }
+        if keyboardPushed, keyboardStartsDown { ultraKeyboard?.startsDown = true }
         if appeared { ultraKeyboard?.activate() }
     }
 
@@ -944,7 +996,10 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
     private func floatingDockChanged() {
         guard contentInstalled else { return }
         headerScrim.isHidden = !floatingDock
-        scrim.isHidden = !floatingDock || dock.isHidden
+        // Docked, the scrim is the backdrop under the dock, empty unless
+        // the keyboard moves the list's inset.
+        scrim.isBackdrop = !floatingDock
+        scrim.isHidden = dock.isHidden
         if !floatingDock && !dockDetailsVisible { setDockDetailsVisible(true) }
     }
 
@@ -957,6 +1012,10 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
 
     private func sessionChanged(_ state: ChatSessionState) {
         session = state
+        if awaitingRecord, state.record != nil {
+            awaitingRecord = false
+            awaitingRecordTask.task?.cancel()
+        }
         sessionApplied = true
         rows?.update { $0.session = state }
         updateHeader()
@@ -1063,7 +1122,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         // a stand-in's title is "New chat" for as long as it stands.
         let pending = PendingChats.isPendingChatId(sessionId)
         let headerRecord = session.record ?? (pending ? anchorRecord : nil)
-        var model = ChatHeaderModel(session: headerRecord, dataReady: session.dataReady || isFixture, gitStatus: gitStatus, pending: pending && headerRecord == nil)
+        var model = ChatHeaderModel(session: headerRecord, dataReady: (session.dataReady && !awaitingRecord) || isFixture, gitStatus: gitStatus, pending: pending && headerRecord == nil)
         if pending, model.title != .loading { model.title = .name(nil) }
         var title = switch model.title {
         case .loading: ""
@@ -1074,9 +1133,9 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         // under it holds its tabs. Under the name is the status, as in the
         // agent chat: the branch and line counts are on session info.
         if let checkout {
-            title = checkout.workspaceName ?? model.subtitle ?? checkout.projectName
+            title = checkout.headerTitle(metadata: headerRecord?.metadata, gitStatus: gitStatus)
         }
-        if isComposing { title = Strings.Session.newChat }
+        if isComposing || (awaitingRecord && session.record == nil) { title = Strings.Session.newChat }
         navigationItem.title = title
         headerTitle = title
         applyTitleAndStatus()
@@ -1122,7 +1181,9 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         let id = headerSessionId
         guard id != gitSessionId else { return }
         gitSessionId = id
-        gitStatus = nil
+        // Another tab of the checkout on screen shares its status: the
+        // header keeps it until the new observation answers.
+        if checkout == nil { gitStatus = nil }
         gitTask.task = Task { [weak self] in
             for await status in await git.observe(sessionId: id) {
                 guard let self, !Task.isCancelled else { return }
@@ -1137,8 +1198,9 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         let id = headerSessionId
         guard id != checkoutSessionId else { return }
         checkoutSessionId = id
-        // The seed is this chat's own checkout.
-        let seeded = id == sessionId ? seededCheckout : nil
+        // The seed is this chat's own checkout, or on a switch the one on
+        // screen.
+        let seeded = seededCheckout?.id == id ? seededCheckout?.checkout : nil
         seededCheckout = nil
         if let seeded {
             checkout = seeded
@@ -1188,25 +1250,213 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         if isShown { UIView.performWithoutAnimation { view.layoutIfNeeded() } }
     }
 
-    /// Switching swaps the chat in place rather than pushing a screen, so
+    /// Switching shows the tab in this screen rather than pushing one, so
     /// back still returns to the list.
-    private func selectTab(_ id: String) {
+    private func selectTab(_ id: String, pending: PendingChat? = nil) {
         guard id != sessionId, id != selectedTabId else { return }
-        switchChat(to: id)
+        switchChat(to: id, pending: pending)
     }
 
-    /// Replace the tab immediately, then prepare its content with the
-    /// same cancellable construction used by a push.
-    private func switchChat(to id: String) {
-        guard let navigation = navigationController, navigation.viewControllers.contains(self) else { return }
+    /// The screen shows another tab of its checkout in place. The header,
+    /// the strip and the dock stay; only what belongs to a chat moves to
+    /// the new one, and nothing of the tab left shows in it:
+    /// - the old tab's rows stay until the new tab's first rows replace
+    ///   them in one apply (`holdSwitch`), never a spinner between;
+    /// - the new tab gets a composer of its own, reading its own draft,
+    ///   attachments and picks; the old one stays in the dock until that
+    ///   draft is in, then goes, writing its draft to its own chat
+    ///   (`retireComposer`);
+    /// - the header keeps naming the checkout, from the first frame.
+    /// `pending` is a chat the strip's `+` is opening, known before the
+    /// account's pending chats say so.
+    private func switchChat(to id: String, pending: PendingChat? = nil) {
+        guard contentInstalled, id != sessionId else { return }
+        // A stand-in left once it has settled or failed is done with, as
+        // when its screen goes (`didMove(toParent:)`).
+        if let left = pendingChat, left.sessionId != nil || left.status == .failed {
+            let chats = services.pendingChats
+            Task { await chats.dismiss(id: left.id) }
+        }
+        MessageLiftOverlay.putBack(from: self)
         keepStripOffset()
-        let next = LegacyChatViewController(context: context, session: account, sessionId: id)
-        next.inheritedStripOffset = tabStrip.isHidden ? nil : tabStrip.offset
-        TabletRoutes.record(.session(id: id), for: next)
-        guard let index = navigation.viewControllers.firstIndex(of: self) else { return }
-        var stack = navigation.viewControllers
-        stack[index] = next
-        navigation.setViewControllers(stack, animated: false)
+        let leftRecord = session.record
+        let leftId = chatId
+        endChat()
+        connectionTask?.cancel()
+        awaitingRecord = false
+        awaitingRecordTask.task?.cancel()
+        resuming = false
+        goalInFlight = nil
+        questionSheet?.dismiss(animated: false)
+        sessionId = id
+        chatId = id
+        services = Self.services(account: account, context: context, sessionId: id)
+        chatAttachments = makeChatAttachments()
+        TabletRoutes.record(.session(id: id), for: self)
+        // Until the new tab's own projection is in (`seed`), the record
+        // home holds, and its status, which its composer takes over; what
+        // that projection decides (the dock's bars, the rows) stays the
+        // tab left's until then. The checkout's name stays as it is.
+        let home = account.homeFeed.latest
+        let cached = home?.sessions.first { $0.id == id }
+        session = ChatSessionState(record: cached, settings: session.settings, dataReady: session.dataReady)
+        sessionStatus = cached.map { SessionComposerView.headerStatus(record: $0, now: home?.presenceNow) }
+        if let pending { pendingChats[pending.id] = pending }
+        let pendingChat = PendingChats.isPendingChatId(id) ? pendingChats[id] : nil
+        // The checkout is the one on screen: observed again from it, so the
+        // same answer changes nothing.
+        seededCheckout = checkout.map { (id: pendingChat?.anchorSessionId ?? id, checkout: .some($0)) }
+        holdSwitch()
+        replaceComposer()
+        UIView.performWithoutAnimation {
+            // What it shows for the session from its first frame.
+            updateComposer()
+            pendingChatChanged(pendingChat)
+            // Opened beside the tab left: its header reads that tab's
+            // record from the start.
+            if let chat = pendingChat, chat.anchorSessionId == leftId, anchorRecord == nil {
+                anchorRecord = leftRecord
+                anchorMetadata = leftRecord?.metadata
+            }
+            updateHeader()
+            updateTabStrip()
+            view.layoutIfNeeded()
+        }
+        // A store write: never on the main thread.
+        let actions = account.actions
+        Task.detached(priority: .userInitiated) { actions.markRead(sessionId: id) }
+        account.spawnRequests.release(sessionId: id)
+        // The shell keeps the sidebar's row on the tab shown.
+        if let navigation = navigationController {
+            navigation.delegate?.navigationController?(navigation, didShow: self, animated: false)
+        }
+        let generation = chatGeneration
+        let seed = services.seed
+        connectionTask = Task { [weak self] in
+            let seed = await Task.detached(priority: .userInitiated) { seed() }.value
+            guard let self, !Task.isCancelled, self.chatGeneration == generation,
+                  self.context.account.session === self.account else { return }
+            UIView.performWithoutAnimation {
+                if let seed { self.seed(seed) }
+                self.observeChat()
+            }
+        }
+    }
+
+    /// From a tab switch to the new tab's first rows: the old rows and the
+    /// placeholder stay as they are, and nothing animates. At most
+    /// `ChatOpening.limit`, after which the new tab shows what it has.
+    private var switchHeld = false
+    private let switchHoldTask = TaskHolder()
+    /// The tab left's rows and placeholder as drawn, over them until the
+    /// new tab's are drawn: both are drawn off the main thread, a frame or
+    /// two after they are applied.
+    private var listCover: UIView?
+    private var listCoverLink: CADisplayLink?
+    private var listCoverStarted: CFTimeInterval = 0
+
+    /// Whether a tab switch still shows the tab left's rows, for tests.
+    var isHoldingSwitch: Bool { switchHeld || listCover != nil || retiringComposer != nil }
+
+    private func holdSwitch() {
+        switchHeld = true
+        rowsApplied = false
+        // The rows on screen are the tab left's until then.
+        list.isUserInteractionEnabled = false
+        if listCover == nil {
+            let cover = UIView(frame: view.bounds)
+            cover.isUserInteractionEnabled = false
+            // Opaque, so the new rows drawing under it don't show through.
+            cover.backgroundColor = view.backgroundColor
+            for shown in [list, placeholder] where !shown.isHidden {
+                guard let drawn = shown.snapshotView(afterScreenUpdates: false) else { continue }
+                drawn.frame = shown.frame
+                cover.addSubview(drawn)
+            }
+            view.insertSubview(cover, aboveSubview: placeholder)
+            listCover = cover
+        }
+        listCoverStarted = CACurrentMediaTime()
+        listCoverLink?.invalidate()
+        let link = CADisplayLink(target: self, selector: #selector(checkListCover))
+        link.add(to: .main, forMode: .common)
+        listCoverLink = link
+        let generation = chatGeneration
+        switchHoldTask.task = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(ChatOpening.limit * 1000)))
+            guard !Task.isCancelled, let self, self.chatGeneration == generation else { return }
+            self.releaseSwitch()
+        }
+    }
+
+    private func releaseSwitch() {
+        guard switchHeld else { return }
+        switchHeld = false
+        switchHoldTask.task?.cancel()
+        list.isUserInteractionEnabled = true
+        // The new tab's placeholder first, so the cover waits for it too.
+        UIView.performWithoutAnimation {
+            updatePlaceholder()
+            view.layoutIfNeeded()
+        }
+        checkListCover()
+    }
+
+    /// The cover goes once the new tab's rows are drawn, or the tab left's
+    /// are gone from the list if it has none, in the frame they show; never
+    /// after `ChatOpening.limit`.
+    @objc private func checkListCover() {
+        guard !switchHeld || CACurrentMediaTime() - listCoverStarted > ChatOpening.limit else { return }
+        // An empty apply reaches UltraList's rows a pass later.
+        let rowsDrawn = list.plans.isEmpty ? list.ultra.list.items.isEmpty : list.isDisplayReady
+        let drawn = rowsDrawn && (placeholder.isHidden || placeholder.measure.isSettled)
+        guard drawn || CACurrentMediaTime() - listCoverStarted > ChatOpening.limit else { return }
+        listCoverLink?.invalidate()
+        listCoverLink = nil
+        listCover?.removeFromSuperview()
+        listCover = nil
+        updateHeaderBackdrop(distanceFromOldest: list.maximumVisibleMinY - list.visibleMinY)
+        // The new tab's composer, if it is in, shows with them.
+        if retiringComposer != nil {
+            view.setNeedsLayout()
+            UIView.performWithoutAnimation { view.layoutIfNeeded() }
+        }
+    }
+
+    /// The new tab's composer, made for its chat as a fresh screen's is,
+    /// so its draft, attachments and picks are its own. The old one keeps
+    /// its place, and the dock its height, until the new one has its draft
+    /// measured; both are swapped in one layout (`retireComposer`).
+    private func replaceComposer() {
+        let old = composer
+        if retiringComposer == nil {
+            retiringComposer = old
+        } else {
+            // Switched again before the last one was in: it never shows.
+            composerReveal.catcher.removeFromSuperview()
+            old.removeFromSuperview()
+        }
+        let next = makeComposer()
+        next.composerDelegate = self
+        composer = next
+        composerReveal = ChatComposerReveal(composer: next)
+        dock.insertSubview(next, belowSubview: retiringComposer ?? old)
+        dock.addSubview(composerReveal.catcher)
+        view.setNeedsLayout()
+    }
+
+    /// The new tab's composer is restored and its rows are drawn: it takes
+    /// the old one's place in this layout pass, in the frame the rows show.
+    /// A keyboard up stays up, on the new composer.
+    private func retireComposer() {
+        // A tap on it while it waited (`ChatComposerReveal`) shows it now.
+        guard let old = retiringComposer, composer.isRestored, listCover == nil || composer.isTextFocused else { return }
+        retiringComposer = nil
+        let focused = old.isTextFocused
+        if focused { composer.focus() }
+        // Its pending edit is written to its own chat as it leaves.
+        old.removeFromSuperview()
+        old.composerDelegate = nil
     }
 
     /// Archiving the open tab moves the screen to its neighbour first, the
@@ -1324,24 +1574,58 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
             return
         }
         let chat = LegacyChatViewController(context: context, session: account, sessionId: ComposeChat.makeId())
-        ComposeNavigation.replace(self, with: chat)
+        ComposeNavigation.replace(self, with: chat, keyboardUp: composer.isTextFocused)
     }
 
     private func composeChanged() {
         guard isComposing else { return }
         updateHeader()
         updateComposeTarget()
+        if contentInstalled { updateComposer() }
+        showHeader(animated: true)
     }
 
-    /// The machine and folder the first send goes to; while it starts the
+    /// The header shown: Back alone while an empty compose chat has
+    /// nothing sent; its name, status and Compose once the first send
+    /// starts the session (`ConversationHeader`). A refused start is
+    /// empty again.
+    private var headerShown: Bool?
+
+    private func showHeader(animated: Bool) {
+        let shown = !isComposing || composing?.isStarting == true
+        guard shown != headerShown else { return }
+        headerShown = shown
+        ConversationHeader.show(shown, title: header, items: composeItems, on: navigationItem, animated: animated)
+    }
+
+    /// What the first send makes and where it goes; while it starts the
     /// target is fixed, and once the chat is real it goes.
     private func updateComposeTarget() {
         guard let compose = composing else { return }
         if !isComposing { composeTarget.isHidden = true }
+        // Made: the panel stays as it was while it goes, though the draft
+        // already offers a session again.
+        guard compose.sessionId == nil else { return }
+        // Nothing of it until this account's computers are known, so it
+        // comes in its final shape, the kinds or a session alone.
+        composeTarget.isHidden = !compose.knowsComputers
         composeTarget.isLocked = compose.isStarting
-        composeTarget.showsMachine = compose.asksMachine
+        // The kinds show where a computer's Happy Agent makes more than a
+        // session (`shownKinds`).
+        composeTarget.setSessionKinds(compose.shownKinds, enabled: compose.enabledKinds, current: compose.kind, botName: compose.drafts.botName)
+        composeTarget.showsMachine = true
         composeTarget.machine.title = compose.machineName
+        composeTarget.machine.status = compose.machineStatus
         composeTarget.folder.title = compose.folderName
+        // Nothing to run: the row is setup help, as home's dock had it.
+        let help = compose.offersHarnessHelp
+        let harness = composeTarget.harness
+        harness.title = help ? Strings.Home.harnessHelp : compose.composer.choices.currentAgent.name
+        harness.icon = .ionicons(help ? "help-circle-outline" : "hardware-chip-outline")
+        harness.menu = help ? nil : harness.menu ?? compose.harnessMenu()
+        harness.showsMenuAsPrimaryAction = !help
+        harness.accessibilityLabel = help ? Strings.Home.harnessHelpLabel : Strings.Home.harnessTitle
+        harness.accessibilityTraits = help ? .link : .button
         view.setNeedsLayout()
     }
 
@@ -1357,18 +1641,82 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         #endif
     }
 
+    /// Pushed by `KeyboardPush`: the keyboard comes up with the push, held
+    /// by a stand-in until the push is over.
+    private var keyboardPushed = false
+    /// Built before the push, while the keyboard came (`keyboardPushWillWait`).
+    private var prebuilt = false
+    private var keyboardStartsDown = false
+
+    /// An empty compose builds all but its connection while the keyboard
+    /// comes, nothing moving yet, rather than in the push's first frame;
+    /// the connection waits for the screen to be in its stack.
+    func keyboardPushWillWait() {
+        guard isComposing, !constructionStarted, !prebuilt else { return }
+        prebuilt = true
+        installList()
+        installHeader()
+        installDock()
+        installButtons()
+        installTabStrip()
+        installKeyboardTracker()
+        installComposer()
+    }
+
+    /// Laid out with the keyboard down, unless it was up already.
+    func keyboardPushWillStart(keyboardUp: Bool) {
+        keyboardPushed = true
+        keyboardStartsDown = !keyboardUp
+    }
+
+    /// Built as the push started, this screen's keyboard wasn't listening
+    /// when the notification was posted: it hears it now, the dock riding
+    /// the keyboard up from where it was laid out.
+    func keyboardPushStarted(_ keyboard: Notification) {
+        ultraKeyboard?.hear(keyboard)
+    }
+
     /// The session the first send started: the screen becomes its chat in
     /// place, keeping the composer, its keyboard and whatever was typed
     /// since (`becomeChat`).
     private func composeStarted(_ real: String) {
+        awaitRecord()
         becomeChat(real)
         composing?.cancel()
         composing = nil
         composeTarget.dismiss()
         updateHeader()
+        showHeader(animated: true)
         updatePlaceholder()
-        list.scrollToNewest(animated: true)
+        list.revealNextSend()
     }
+
+    /// A session this screen just made, whose row the account's home
+    /// snapshot hasn't brought yet: the daemon has answered and the store
+    /// confirmed it (`ensureSessionReady`), but the shared snapshot the chat
+    /// reads can still be the one from before. Until the record is seen,
+    /// a missing one is on its way, not deleted: the chat waits with its
+    /// composer. A record seen and then gone is deleted, as is one that
+    /// never comes.
+    private var awaitingRecord = false
+    private let awaitingRecordTask = TaskHolder()
+    /// How long a missing row is on its way; shorter in tests.
+    var recordWait: Duration = .seconds(15)
+
+    private func awaitRecord() {
+        awaitingRecord = true
+        let wait = recordWait
+        awaitingRecordTask.task = Task { [weak self] in
+            try? await Task.sleep(for: wait)
+            guard !Task.isCancelled, let self, self.awaitingRecord else { return }
+            self.awaitingRecord = false
+            self.updateHeader()
+            self.updatePlaceholder()
+        }
+    }
+
+    /// Whether the screen is waiting for its fresh session's row, for tests.
+    var isAwaitingRecord: Bool { awaitingRecord }
 
     private func pendingChatChanged(_ chat: PendingChat?) {
         guard chat != pendingChat else { return }
@@ -1388,6 +1736,9 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         pendingChat = chat
         if let real = chat?.sessionId, real != chatId {
             becomeChat(real)
+            // The stand-in's placeholder stays until the session's rows
+            // replace it, never a spinner between.
+            if contentInstalled { holdSwitch() }
         }
         updateHeader()
         updatePlaceholder()
@@ -1431,7 +1782,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         let known = checkout.tabs.map(\.id)
         Task { [weak self] in
             let chat = await launcher.open(anchorSessionId: openId, knownSessionIds: known)
-            self?.selectTab(chat.id)
+            self?.selectTab(chat.id, pending: chat)
         }
     }
 
@@ -1448,6 +1799,8 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
     /// this one is gone; in a session, a spinner until its messages are in
     /// and EmptyMessages if there are none.
     private func updatePlaceholder() {
+        // The tab left's stays until the new tab's rows replace it.
+        guard !switchHeld else { return }
         let content: ChatPlaceholderView.Content?
         var fullScreen = false
         if let record = session.record {
@@ -1464,6 +1817,9 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         } else if isComposing {
             // The empty chat: the composer, and where it goes.
             content = nil
+        } else if awaitingRecord {
+            // Just made, its row on its way: the composer stays.
+            content = .loading
         } else if isPendingChat {
             // The composer stays: it is the one thing on this screen that
             // survives the chat's arrival.
@@ -1477,7 +1833,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         list.isHidden = fullScreen
         if dock.isHidden != fullScreen {
             dock.isHidden = fullScreen
-            scrim.isHidden = fullScreen || !floatingDock
+            scrim.isHidden = fullScreen
             view.setNeedsLayout()
         }
     }
@@ -1633,7 +1989,11 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
             usage: facts?.usage,
             delivery: facts?.delivery ?? [:],
             isLoaded: facts?.isLoaded ?? false,
-            hasPendingQuestion: facts?.hasPendingQuestion ?? false
+            hasPendingQuestion: facts?.hasPendingQuestion ?? false,
+            newSessionChoices: isComposing ? composing?.composer.choices : nil,
+            newSessionPlaceholder: isComposing ? composing?.placeholder : nil,
+            isStartingNewSession: isComposing && composing?.isStarting == true,
+            newSessionTakesAttachments: isComposing && composing?.takesAttachments == true
         ))
     }
 
@@ -1642,7 +2002,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
     /// has the new one.
     private func applyRows(_ update: ChatRowsUpdate) -> Bool {
         if update.list != nil,
-           update.width != list.bounds.width || update.text != list.traitCollection.textEnvironment {
+           update.width != list.contentWidth || update.text != list.traitCollection.textEnvironment {
             return false
         }
         ApplyPerf.measure(.chatList) {
@@ -1662,11 +2022,16 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
             // applies, and may ask for the next page.
             appliedGrows = update.grows
             reachesOldest = update.reachesOldest
+            var switched = false
             if let rows = update.list {
                 oldestBoundary = update.oldestBoundary
                 touched += list.apply(rows, animated: rowsApplied)
+                // A switched tab opens at its newest message, as a fresh one.
+                if switchHeld { list.scrollToNewest(animated: false) }
+                switched = switchHeld
                 rowsApplied = true
             }
+            if switched { releaseSwitch() }
             if windowReset {
                 // History W3: the window dropped rows it showed; it is back
                 // at the newest, and so is the reader.
@@ -1702,7 +2067,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
     private func scheduleMeasure() {
         guard let rows else { return }
         let view = ChatRowsView(
-            width: list.bounds.width,
+            width: list.contentWidth,
             maxContentWidth: maxContentWidth,
             text: ChatRowText(environment: list.traitCollection.textEnvironment, words: words),
             permissionListMaxHeight: permissionListMaxHeight,
@@ -1731,14 +2096,21 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         scheduleMeasure()
     }
 
-    // MARK: ChatListViewDelegate
-
-    func chatList(_ list: ChatListView, didScroll distanceFromNewest: CGFloat, distanceFromOldest: CGFloat) {
+    /// The fade behind the bar while rows are under it. A tab switch's
+    /// cover keeps the tab left's until it goes.
+    private func updateHeaderBackdrop(distanceFromOldest: CGFloat) {
+        guard listCover == nil else { return }
         let backdrop = LegacyChatScreenLayout.headerBackdropVisible(distanceFromOldest: distanceFromOldest)
         if backdrop != headerBackdropVisible {
             headerBackdropVisible = backdrop
             headerScrim.presence = backdrop ? 1 : 0
         }
+    }
+
+    // MARK: ChatListViewDelegate
+
+    func chatList(_ list: ChatListView, didScroll distanceFromNewest: CGFloat, distanceFromOldest: CGFloat) {
+        updateHeaderBackdrop(distanceFromOldest: distanceFromOldest)
         let showButton = LegacyChatScreenLayout.showsScrollButton(distanceFromNewest: distanceFromNewest)
         if (scrollButton.alpha > 0) != showButton {
             UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
@@ -1831,8 +2203,8 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         case .copyMenu, .selectable, .markdownSelectable:
             // Long presses; see `chatList(_:hold:frame:at:)`.
             break
-        case .openMedia, .openArtifact, .toggleTurn:
-            // Only V2 conversations show media, artifacts and turns.
+        case .openMedia, .openArtifact, .openPipelineRun, .toggleTurn, .openURL, .linkButton:
+            // Only V2 conversations show media, artifacts, turns and tool screens.
             break
         case .toggleDownload(let ref):
             chatAttachments?.toggle(ref)
@@ -1847,7 +2219,23 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         }
     }
 
-    func chatList(_ list: ChatListView, hold action: ChatRowAction, frame: CGRect, at point: CGPoint) {
+    func chatList(_ list: ChatListView, hold action: ChatRowAction, frame: CGRect, at point: CGPoint, canvas: ChatPlanView?) {
+        // A message lifts, Telegram's way, with Copy and Select.
+        if let plan = canvas?.plan, let selection = plan.selection, let window = view.window {
+            switch action {
+            case .copyMenu, .markdownSelectable:
+                let adapter = list.ultra
+                let source = MessageLiftSource(
+                    plan: plan, selection: selection,
+                    canvas: { [weak adapter] in adapter?.canvas(forPlan: plan.id) },
+                    setLifted: { [weak adapter] lifted in adapter?.liftedId = lifted ? plan.id : nil },
+                    host: self
+                )
+                if MessageLiftOverlay.present(source, in: window) != nil { return }
+            default:
+                break
+            }
+        }
         switch action {
         case .copyMenu(let text):
             ChatCopyMenu.present(copying: text, anchor: frame, in: list)
@@ -1862,6 +2250,10 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
         default:
             chatList(list, perform: action)
         }
+    }
+
+    func chatList(_ list: ChatListView, selectText text: String) {
+        push(.textSelection(text: text), context: context)
     }
 
     func chatList(_ list: ChatListView, openLink url: String) {
@@ -1937,6 +2329,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
     /// animated before the screen's first frame.
     func composerDidInvalidateHeight(_ composer: any ChatComposerView) {
         view.setNeedsLayout()
+        guard composer === self.composer || composer === retiringComposer else { return }
         if isShown {
             // UltraList never moves inside a UIView animation: its newest
             // inset goes on the composer's own (its default curve), so the
@@ -1956,6 +2349,7 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
 
     /// The session's status is the header's, under its name.
     func composerDidChangeHeaderStatus(_ composer: any ChatComposerView) {
+        guard composer === self.composer else { return }
         sessionStatus = composer.headerStatus
         applyTitleAndStatus()
     }
@@ -1964,20 +2358,35 @@ final class LegacyChatViewController: UIViewController, ChatListViewDelegate, Ch
     /// for it, now. A report for the chat before a retarget isn't this
     /// one's.
     func composerDidRestore(_ composer: any ChatComposerView, generation: Int) {
-        guard generation == composer.restoreGeneration else { return }
+        guard composer === self.composer, generation == composer.restoreGeneration else { return }
+        if retiringComposer != nil {
+            view.setNeedsLayout()
+            UIView.performWithoutAnimation { view.layoutIfNeeded() }
+        }
         view.layoutIfNeeded()
         composerReveal.restored(generation: generation)
         opening?.check()
-        takeComposeFocus()
+        // During a `KeyboardPush` the composer waits for the push's end.
+        if !keyboardPushed { takeComposeFocus() }
+    }
+
+    /// Telegram's send: at the newest message it flies in from the
+    /// composer; further up, `didSend` scrolls down to it instead.
+    func composerWillSend(_ composer: any ChatComposerView, from card: AgentInputCardView) {
+        guard composer === self.composer, !isComposing, ChatSendFlight.flies(distance: list.distanceFromNewest) else { return }
+        list.ultra.flight = ChatSendFlight(source: ChatSendFlight.source(from: card, in: view), host: view, message: nil)
     }
 
     func composer(_ composer: any ChatComposerView, didSend localId: String) {
+        // A send from the tab left is its own chat's.
+        guard composer === self.composer else { return }
         // The first send made the session: this screen is its chat now.
         if let compose = composing, isComposing, let real = compose.sessionId {
             composeStarted(real)
             return
         }
-        list.scrollToNewest(animated: true)
+        list.ultra.flight?.identify(localId)
+        list.revealNextSend()
         // A message sent while the agent waits on questions answers them:
         // once it is delivered, the forms are dismissed (SessionView's
         // handleSend), so the agent reads the text as the reply.
@@ -2043,6 +2452,12 @@ private final class TaskHolder {
 final class ChatScrimView: UIView {
     override class var layerClass: AnyClass { CAGradientLayer.self }
 
+    /// The docked layout's backdrop under the dock: the screen's ground,
+    /// solid, where the list used to stop.
+    var isBackdrop = false {
+        didSet { if isBackdrop != oldValue { update() } }
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
@@ -2059,6 +2474,11 @@ final class ChatScrimView: UIView {
 
     private func update() {
         guard let gradient = layer as? CAGradientLayer else { return }
+        backgroundColor = isBackdrop ? UIColor(Palette.surface) : nil
+        guard !isBackdrop else {
+            gradient.colors = nil
+            return
+        }
         let dark = traitCollection.userInterfaceStyle == .dark
         let base: UIColor = dark ? .black : .white
         let stops: [CGFloat] = dark ? [0, 0.20, 0.66] : [0, 0.18, 0.74]

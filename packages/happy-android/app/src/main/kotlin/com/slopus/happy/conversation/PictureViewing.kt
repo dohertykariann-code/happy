@@ -115,13 +115,52 @@ object PictureViewing {
     /** "N of M" as the page's position reads; null for a viewer of one. */
     fun position(index: Int, count: Int): Pair<Int, Int>? = if (count > 1 && index in 0 until count) index + 1 to count else null
 
+    /** A rectangle in px, left and top first. */
+    data class Box(val x: Float, val y: Float, val width: Float, val height: Float) {
+        val centerX: Float get() = x + width / 2
+        val centerY: Float get() = y + height / 2
+        fun meets(other: Box): Boolean = width > 0 && height > 0 && x < other.x + other.width && other.x < x + width && y < other.y + other.height && other.y < y + height
+    }
+
+    /**
+     * The picture on its way between its thumbnail and its place in the
+     * viewer (Telegram's PhotoViewer opening from and closing into its
+     * `PlaceProviderObject`), at [progress] (0 on the thumbnail, 1 at rest).
+     * The picture keeps its resting layout ([frame]) and is scaled about
+     * its middle by [scale] and moved by [dx], [dy]; what shows of it is
+     * the window between the thumbnail and the frame, in the picture's own
+     * px ([clip], rounded by [radius]), so it starts filling the thumbnail
+     * as the thumbnail crops it, corners and all.
+     */
+    data class Flight(val scale: Float, val dx: Float, val dy: Float, val clip: Box, val radius: Float)
+
+    fun flight(origin: Box, frame: Box, originRadius: Float, progress: Float): Flight {
+        val t = progress.coerceIn(0f, 1f)
+        fun lerp(from: Float, to: Float) = from + (to - from) * t
+        // Filling the thumbnail, cropped as it crops: the larger of the two ratios.
+        val cover = if (frame.width > 0 && frame.height > 0) max(origin.width / frame.width, origin.height / frame.height) else 1f
+        val scale = lerp(cover, 1f)
+        val windowWidth = lerp(origin.width, frame.width)
+        val windowHeight = lerp(origin.height, frame.height)
+        val clipWidth = windowWidth / scale
+        val clipHeight = windowHeight / scale
+        return Flight(
+            scale = scale,
+            dx = lerp(origin.centerX, frame.centerX) - frame.centerX,
+            dy = lerp(origin.centerY, frame.centerY) - frame.centerY,
+            clip = Box((frame.width - clipWidth) / 2, (frame.height - clipHeight) / 2, clipWidth, clipHeight),
+            radius = lerp(originRadius, 0f) / scale,
+        )
+    }
+
     private fun rounded(value: Float): Float = if (value >= 0) floor(value + 0.5f) else -floor(-value + 0.5f)
 }
 
 /**
  * Everything a conversation shows that the viewer pages through, in the
  * conversation's order (iOS's `Picture.all(in:)`): a person's photos (all
- * of them, also the ones past the four their row shows), an agent's inline
+ * of them, also the ones past the four their row shows, and those it
+ * carries as attachments), an agent's inline
  * pictures, and the pictures and recordings tools presented. Files are
  * not among them; they open elsewhere.
  */
@@ -140,27 +179,33 @@ object ConversationViewing {
         val entries = ArrayList<Entry>()
         for (row in rows.asReversed()) {
             when (row) {
-                is ConversationRow.User -> row.pictures.forEachIndexed { index, picture ->
-                    entries += Entry(ViewerItem(pictureKey(row.key, index), pictureLabel), inline = picture)
+                is ConversationRow.User -> {
+                    row.pictures.forEachIndexed { index, picture ->
+                        entries += Entry(ViewerItem(pictureKey(row.key, index), pictureLabel), inline = picture)
+                    }
+                    entries += presented(row.files, pictureLabel, videoLabel)
                 }
                 is ConversationRow.Picture -> entries += Entry(ViewerItem(pictureKey(row.key, 0), pictureLabel), inline = row.image)
-                is ConversationRow.Media -> row.items.filter { it.item.isVisual }.forEach { ref ->
-                    val video = ref.item.kind == "video"
-                    entries += Entry(
-                        ViewerItem(
-                            key = presentedKey(ref),
-                            label = ref.item.name.ifEmpty { if (video) videoLabel else pictureLabel },
-                            isVideo = video,
-                            width = ref.item.width?.toFloat(),
-                            height = ref.item.height?.toFloat(),
-                            thumbhash = ref.item.thumbhash,
-                        ),
-                        presented = ref,
-                    )
-                }
+                is ConversationRow.Media -> entries += presented(row.items, pictureLabel, videoLabel)
                 else -> Unit
             }
         }
         return entries
     }
+
+    private fun presented(items: List<MediaRef>, pictureLabel: String, videoLabel: String): List<Entry> =
+        items.filter { it.item.isVisual }.map { ref ->
+            val video = ref.item.kind == "video"
+            Entry(
+                ViewerItem(
+                    key = presentedKey(ref),
+                    label = ref.item.name.ifEmpty { if (video) videoLabel else pictureLabel },
+                    isVideo = video,
+                    width = ref.item.width?.toFloat(),
+                    height = ref.item.height?.toFloat(),
+                    thumbhash = ref.item.thumbhash,
+                ),
+                presented = ref,
+            )
+        }
 }

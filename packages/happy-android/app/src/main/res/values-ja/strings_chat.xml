@@ -9,7 +9,6 @@
     <string name="chat_created">%1$s に作成</string>
     <string name="chat_permissions_in_terminal">権限はターミナルにのみ表示されます。アプリから操作するにはリセットするかメッセージを送信してください。</string>
     <string name="chat_stop">停止</string>
-    <string name="chat_voice">音声</string>
     <string name="chat_send">送信</string>
     <string name="chat_markdown_image">Markdown の画像</string>
     <string name="chat_remove_image">%1$s を削除</string>
@@ -31,4 +30,9 @@
     <string name="files_update_agent">このセッションの変更を見るには、コンピューターの Happy Agent をアップデートしてください。</string>
     <string name="files_no_comparison">このワークスペースでは origin/main との比較を利用できません。</string>
     <string name="files_no_details">この比較にはファイルの詳細がありません。</string>
+    <string name="link_status_updating">同期中…</string>
+    <string name="link_status_connecting">接続中…</string>
+    <string name="link_status_waiting_for_network">ネットワーク待機中…</string>
+    <string name="link_status_restarting">エージェント再起動中…</string>
+    <string name="message_select">選択</string>
 </resources>

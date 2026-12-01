@@ -16,7 +16,12 @@ vi.mock('@/ui/logger', () => ({
 }));
 
 vi.mock('@/configuration', () => ({
-  configuration: { currentCliVersion: 'test' },
+  configuration: {
+    currentCliVersion: 'test',
+    daemonStateFile: '/tmp/happy-control-client-test.state',
+    legacyDaemonStateFile: '/tmp/happy-control-client-test.legacy-state',
+    daemonLockFile: '/tmp/happy-control-client-test.lock',
+  },
 }));
 
 import { checkIfDaemonRunningAndCleanupStaleState } from './controlClient';
@@ -29,7 +34,7 @@ describe('daemon control client health checks', () => {
       httpPort: 12345,
       startTime: 'now',
       startedWithCliVersion: 'test',
-      controlToken: 'control-token',
+      controlToken: 'a'.repeat(64),
     });
   });
 
@@ -37,15 +42,15 @@ describe('daemon control client health checks', () => {
     vi.unstubAllGlobals();
   });
 
-  it('treats a 401 as proof that the control server is the daemon and includes its token', async () => {
+  it('rejects a 401 from an authenticated control server and includes its token', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 401 });
     vi.stubGlobal('fetch', fetchMock);
 
-    await expect(checkIfDaemonRunningAndCleanupStaleState()).resolves.toBe(true);
+    await expect(checkIfDaemonRunningAndCleanupStaleState()).resolves.toBe(false);
     expect(fetchMock).toHaveBeenCalledWith(
       'http://127.0.0.1:12345/list',
       expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: 'Bearer control-token' }),
+        headers: expect.objectContaining({ Authorization: `Bearer ${'a'.repeat(64)}` }),
       }),
     );
     expect(mocks.clearDaemonState).not.toHaveBeenCalled();

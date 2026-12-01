@@ -6,8 +6,6 @@
 <resources>
     <string name="conversation_details">Chat details</string>
     <string name="conversation_offline">Offline</string>
-    <string name="conversation_revoked">This device was removed</string>
-    <string name="conversation_update_required">Update required</string>
     <string name="conversation_unavailable">This agent connection is not available on this device.</string>
     <string name="conversation_empty">No messages yet.</string>
     <string name="conversation_read_only">This conversation is driven by another agent and can\'t take messages.</string>
@@ -24,6 +22,7 @@
     <string name="conversation_tool_running">Running</string>
     <string name="conversation_tool_failed">Failed</string>
     <string name="conversation_from_agent">From another agent</string>
+    <string name="conversation_self_message">Message to itself</string>
     <string name="conversation_failure_resolved">Retried</string>
     <string name="conversation_compacting">Compacting the conversation…</string>
     <string name="conversation_compacted">Conversation compacted</string>
@@ -37,6 +36,17 @@
     <string name="conversation_permission_from">%1$s asks for permission</string>
     <string name="conversation_answer">Answer</string>
     <string name="conversation_answer_placeholder">Your answer</string>
+    <string name="conversation_ask_choose_one">Choose one</string>
+    <string name="conversation_ask_choose_any">Choose any</string>
+    <string name="conversation_ask_reply_in_composer">Reply in the message box</string>
+    <string name="conversation_ask_answered">Answered</string>
+    <string name="conversation_ask_no_answer">No answer</string>
+    <string name="conversation_ask_submit">Submit</string>
+    <string name="conversation_ask_not_sent">Answer not sent: %1$s</string>
+    <string name="conversation_command_gone">The /%1$s command isn\'t available any more.</string>
+    <string name="conversation_command_busy">/%1$s can\'t run right now. Try again once the agent is idle.</string>
+    <string name="conversation_command_kind_skill">Skill</string>
+    <string name="conversation_command_kind_compaction">Compaction</string>
     <string name="conversation_secret_name">Name for this secret</string>
     <string name="conversation_secret_name_placeholder" translatable="false">deploy-api</string>
     <string name="conversation_secret_value_placeholder">Value</string>
@@ -75,22 +85,19 @@
     <string name="conversation_chief_unavailable">Can\'t open the Chief of Staff</string>
     <string name="conversation_chief_missing">There\'s no Chief of Staff on this computer.</string>
     <string name="conversation_mode_permission">Permissions</string>
-    <string name="conversation_mode_model">Model</string>
-    <string name="conversation_mode_effort">Effort</string>
     <string name="conversation_send">Send</string>
     <string name="conversation_stop">Stop</string>
     <string name="conversation_attach_picture">Add picture</string>
     <string name="conversation_remove_picture">Remove picture</string>
     <string name="conversation_composer_more">More</string>
-    <string name="conversation_mode_label">Model %1$s, effort %2$s</string>
-    <string name="conversation_mode_label_model_only">Model %1$s</string>
-    <string name="conversation_mode_permission_item">Permissions: %1$s</string>
     <string name="conversation_pictures_too_large_title">Pictures too large</string>
     <string name="conversation_pictures_too_large_message">Together these pictures are more than one message can carry. Remove some and send again.</string>
     <!-- Conversation.describe's own words, where the agent gave none. -->
     <string name="conversation_problem_refused">The agent refused this (%1$d).</string>
     <string name="conversation_problem_unknown">Something went wrong.</string>
     <string name="conversation_problem_pictures">Couldn\'t read the pictures to send.</string>
+    <string name="conversation_problem_files_unavailable">File attachments aren\'t available on this server yet.</string>
+    <string name="conversation_problem_file_too_large">%1$s is over 25 MB, too large to send here.</string>
     <!-- A failed turn, as desktop's failure card (conversationFailureMessage) words it. -->
     <string name="conversation_failure_signin_missing">%1$s isn\'t signed in. Run `%2$s`, then retry.</string>
     <string name="conversation_failure_cannot_authenticate">%1$s couldn\'t authenticate. Check its sign-in settings, then retry.</string>
@@ -102,4 +109,10 @@
     <string name="conversation_failure_context_too_long">This conversation is too long for %1$s, even after a reset.</string>
     <string name="conversation_failure_provider_disabled">%1$s is turned off. Turn it on in Settings, then retry.</string>
     <string name="conversation_failure_internal">Something went wrong: %1$s</string>
+    <string name="conversation_editor_expand">Expand</string>
+    <string name="conversation_editor_collapse">Collapse</string>
+    <string name="problem_forbidden">You don\'t have permission to do that.</string>
+    <string name="conversation_role_read_only">You can read this conversation, but you don\'t have permission to send messages.</string>
+    <string name="conversation_message_undisplayable">Hey, this message failed to display.</string>
+    <string name="conversation_report_bug">Report bug</string>
 </resources>

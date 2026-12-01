@@ -1,8 +1,15 @@
 # happy-ios
 
-Native iOS client for Happy, written in Swift with UIKit. It ports
-`packages/happy-app` (React Native) screen by screen. It is not shipped yet:
-nothing here is wired to the release skill or to EAS.
+Native iOS client for Happy, written in Swift with UIKit.
+
+The React Native app has been removed. References below to its implementation
+are historical porting notes, not live source dependencies. Current native
+code, checked-in compatibility fixtures, `happy-wire`, and CLI/agent producers
+are authoritative. Shared translations are plain JSON in
+`packages/happy-i18n/translations`; regenerate with
+`node scripts/generate-translations.mjs` (no TypeScript loader). The old
+RN-based icon, sending and diff generators are retired; their generated assets
+and fixtures remain. Preserve credential and push compatibility on upgrades.
 
 ## Rules
 
@@ -109,10 +116,9 @@ nothing here is wired to the release skill or to EAS.
 
 ## Scope
 
-- **The current Happy protocol, meaning what the current CLI, happy-app
+- **The current Happy protocol, meaning what the native clients, CLI
   and happy-agent actually exchange today** (not what the files are
-  called). `packages/happy-wire`, happy-app's sync code
-  (`packages/happy-app/sources/sync`) and the CLI's routing are the source
+  called). `packages/happy-wire`, the native clients and the CLI's routing are the source
   of truth; when they disagree with this package, this package is wrong.
   - **User text goes out as `role: 'user'` records**,
     `{ role: 'user', content: { type: 'text', text }, meta }`, field for
@@ -147,12 +153,99 @@ nothing here is wired to the release skill or to EAS.
   - artifacts and the recent-sessions screen, which have no entry point;
   - web and desktop-only UI (command palette, shortcut hints, sidebar
     navigator, web tab bar), purchases and analytics.
-- **Voice mode is included by the current product request.** The official
-  ElevenLabs Swift SDK provides WebRTC microphone and speaker transport.
-  Happy's authenticated backend alone grants its free or subscribed allowance;
-  a missing client RevenueCat configuration never prevents a valid grant.
-  Voice stops on background, account switch/sign-out, audio interruption or
-  headphone removal. Client tools use the existing outbox and permission RPCs.
+- **The relay's old voice is deleted** (Kirill): its ElevenLabs voice,
+  composer microphone, status screen, Settings' Voice Assistant page,
+  grant, usage and client tools. Its synced settings
+  (`voiceAssistantLanguage`, `voiceCustomAgentId`, `voiceBypassToken`) stay
+  in the account's settings, unread. A Happy account's sessions have the
+  agent connection's call instead (below; `CallAccount.happyCLI`,
+  `LegacyCallTargets` over the account's home feed, chats, outbox, composer
+  chips and `SessionStarter`; the button in `LegacyHomeViewController`'s
+  header beside Settings; docs/agent-voice-call.md "Happy CLI sessions").
+  It never reads or writes the server's voice usage.
+- **An agent connection's voice call** (`HappyCore/Call`, `HappyUI/Call`) is
+  the app's only voice, on a Happy account too: home's three-bar button beside compose starts
+  it, and Telegram's in-call bar (`CallBarLayout`, `CallWaves`, adapted with
+  Steve's permission) sits above the navigation bar and pushes the window
+  down by its height. It talks to a hosted ElevenLabs agent of its own
+  ("Happy Agent v3public") with four client tools (`CallTool`:
+  listConversations, readConversation, message, navigate) and no permission
+  or question tool, and the phone sends its system prompt (`CallPrompt`, the
+  agent's prompt override); a conversation waiting on the person is a
+  `needsInput` flag on a read only. message's new-task and new-bot are
+  compose's own, navigate's happy://back and happy://home the stack's own
+  back and root, and message's model and effort the composer's pickers'.
+  v2 ("Happy Agent v2public" and its sendMessage, listSessions,
+  getSessionContext and openSession) is what the shipped App Store build
+  calls: frozen, never edited.
+  The call hears from the last four conversations visited or messaged
+  (`CallContext`):
+  only their agents' new words, each piece once and whole when complete
+  (the agent went on past it in its run, or the run is no longer the
+  newest or working; never on a pause, never as it streams, never because
+  the person wrote), and errors that stopped a turn, never status, tools or
+  a prompt to speak. Updates name a conversation by title and parents,
+  with its ref only when that is unclear. Its directory is exactly what the
+  sidebar shows (`CallTarget.list` over home's rows: bots, tasks, subtasks,
+  project conversations, nested), as indented text with refs; a change
+  settles one second from the first, never longer (`DirectorySettle`), and
+  goes whole, as the sidebar is then. It projects the app's own state
+  (`WarmChats` hold, watch and release, the chat's own send), never a read
+  of its own. A conversation it doesn't follow is reached for first, as a
+  finger on its row reaches (`WarmChats.intent`), and both a read and a send
+  wait for its first page: one never opened on this phone takes a message
+  by voice, and a read or send after it finds it kept, not started over.
+  A read of one not current makes it current
+  (`SessionCallTargets.refreshed`, up to eight seconds) and waits for that
+  700 ms at most (`freshWait`): in time, the read is what the computer has
+  and nothing follows. Past that it answers with what the phone has, marked
+  `refreshing`, and what the refresh finds goes as a line of context
+  (`conversation_update`, or a line that nothing is new or it didn't come
+  current). Nothing another conversation says is ever a cue: the agent
+  speaks of it when the person asks, or when it bears on what it is saying.
+  It ends on background, interruption, lost route and account change. For launch it connects to a public agent by its
+  ID (`PublicAgentCallGrants`): a connection mechanism, not authentication.
+  The ID is injected at build time (`HAPPY_CALL_AGENT_V3_ID`, from the ignored
+  `Config/Call.local.xcconfig`, the command line or the environment) and is
+  never committed in code, docs or tests. Without it the tap ends at once as
+  "Voice isn't set up for this connection yet"; never fake a live call.
+  Preview and Release builds fail without it (the Happy target's "Require
+  the voice agent" phase reads the built Info.plist); one that ships nowhere
+  sets `HAPPY_RELEASE_WITHOUT_CALL_AGENT=1`. Each device gets
+  20 free connected minutes in any rolling 30 days (`CallAllowance`, local,
+  provisional). A device's first tap shows voice's welcome and its last
+  free minute the same screen with "Start Voice Session" greyed out: one
+  full-height sheet of the app's own in the first screen's style
+  (`CallSheetViewController`, no vendor UI); closing it starts nothing.
+  The subscription is real where it can be (`Offers`, one presenter, over
+  `Subscription`, one owner, in `HappyCore/Subscription`): StoreKit 2 and
+  RevenueCat's REST API, no RevenueCat SDK, with the build's public key
+  (`HAPPY_REVENUE_CAT_APPLE_KEY` → `HappyRevenueCatAppleKey`). It is on sale
+  only when the current offering's `$rc_monthly` is a one-month
+  auto-renewable App Store product, at the store's price; anything else,
+  nothing is sold. RevenueCat's `pro`, from any product, gives 2 hours a
+  paid month in place of the free time. The customer is the install's own
+  anonymous id, kept on the phone: no Happy account, sign-in or analytics
+  id touches it. Its `appAccountToken` is that id's hex as a UUID, so an
+  active subscription on the Apple ID is adopted by every phone at launch
+  and foreground without a restore. The rules (customer ids, store ids,
+  adoption, restore, the one migration restore, grace, months, retention)
+  are the frozen billing contract shared with Android; read
+  `Subscription.swift` and `ProPass.swift` before changing them. One knowing divergence from RevenueCat's SDK: a
+  transaction is finished only after RevenueCat answers 2xx, never on a
+  4xx. Restore runs on a person's tap only, never at launch. Debug runs
+  can draw it from a fixture (`HAPPY_SUBSCRIPTION_FIXTURE`: `onsale`,
+  `subscribed`, `pending`, `unconfirmed`, `unconfigured`; no store, no
+  network, no charge) or as a no-charge preview (`HAPPY_CALL_OFFER=preview`).
+  Support Happy (an agent connection's Settings boba row, a Happy
+  account's Support us) is the same subscription on its own pushed page
+  (`SupportViewController`), without a voice session: Subscribe always
+  there (greyed out while nothing is on sale), then Restore Purchases and
+  Manage Subscriptions as quiet links. `navigate` to a conversation replaces one on top
+  and goes over anything else (`CallNavigation`). Contract, prompt, tool schemas and rationale:
+  `docs/agent-voice-call.md` at the repository root. Harness hooks
+  (`HAPPY_CALL_FIXTURE`, `HAPPY_CALL_TAP`, `-callLive`, `CallProbe`) are
+  DEBUG only.
 - **Offline first.** Everything the account has is kept in the local
   SQLite store, and the UI reads only from that store. The network only
   moves deltas:
@@ -196,6 +289,15 @@ nothing here is wired to the release skill or to EAS.
   edge, which on a phone (no padding for edits) clips the line numbers.
   Here text scrolls and Write's diff sits edge to edge like Edit's. Built
   in `MessageDetailRenderer`.
+- **A new file reads as the file, not as a diff**, as desktop draws a
+  created one: syntax colour and line numbers, no `+` markers, tint or `@@`
+  bars (`DiffViewOptions.newFile`). Whether a file is new comes from what
+  the caller knows (git status, a `file_diff` or Codex `add`, a Write) and
+  is passed in. It is never read off the rows: an empty file that gained
+  lines is all additions too, and git calls it modified. A Write's card and
+  screen already name the file in their title bar, so NEW +N ends that bar
+  (`ToolCardLayout.Header.badge`, the screen's right bar item) and there is
+  no second header.
 - **The CLI-outdated pill sits under the header on every device.** happy-app
   places it 8 below the top of the content area. On a phone in portrait that
   area runs under the floating header, so the pill ends up behind the header
@@ -360,6 +462,13 @@ nothing here is wired to the release skill or to EAS.
       account, or "Happy account" (rule 10).
     - A registry rebuilt from the Keychain after corruption loses the
       origin, so those accounts come back as legacy.
+  - **A computer's code goes to an account already here.** Opened as a
+    link or scanned to connect, a `happy://terminal?` code goes to the
+    Happy account in use; with an agent connection shown, to the one used
+    last (the registry's active one), which is shown first
+    (`accountForComputer`, `ScanRoute.connectComputerSwitching`).
+    Authenticate Terminal names that account. Only with none here is a new
+    one made; Add account always makes one.
   - **Account id.** The account's anonymous id, derived from its secret,
     so it is known offline and the same account is never listed twice.
   - **Separate caches.** Each account has its own directory,
@@ -381,6 +490,15 @@ nothing here is wired to the release skill or to EAS.
     the others. Their items and caches stay on disk, unused, and are picked
     up again when this app is reinstalled. If the shared account was
     signed out here, the RN build starts signed out.
+- **Team servers sign in with OAuth, not pairing.** A server added by its
+  HTTPS address (`ServerSignInFlow`) is an agent connection whose
+  credentials hold a sign-in grant instead of a device token. Its
+  `SignedInTransport` puts the in-memory access token in `Authorization`,
+  asks `/v0/authentication` after Happy's own `401`, and takes a redirect or
+  an edge `401`/`403` as "sign in again". Previews use WebSocket tunnels where
+  CONNECT can't pass. The redirect URI (`happy://oauth/callback`) is fixed
+  and shared with Android and desktop, so don't change it. See
+  [docs/SERVER-SIGN-IN.md](docs/SERVER-SIGN-IN.md).
 - **Credentials stay in the RN app's Keychain item.** This app reads and
   writes happy-app's `auth_credentials` exactly as expo-secure-store 55
   stores it, so an in-place upgrade (same bundle ids) stays signed in and a
@@ -398,12 +516,62 @@ nothing here is wired to the release skill or to EAS.
   implements this behind `KeychainBackend`, and `SecureStoreTests` pins it
   on Linux. Any other iOS-only secret gets its own item and must never
   touch this one.
-- **Copy comes from happy-app.** English strings are copied verbatim from
-  `packages/happy-app/sources/text/translations/en.ts` into
-  `Sources/HappyUI/Strings.swift`.
+- **Shared copy comes from JSON catalogs.** English is in
+  `packages/happy-i18n/translations/en.json`; run
+  `node scripts/generate-translations.mjs` after catalog changes and commit
+  the generated Swift catalogs and test vectors. Native-only copy remains
+  in `TranslationCatalog.nativeSources` and the native string wrappers.
 - **Design tokens come from happy-app.** They are ported from `theme.ts`
   and the component stylesheets (iOS values) into
   `Sources/HappyLayout/DesignTokens.swift`.
+- **The sky and the cloud are always the shaders' own** (Kirill, every
+  client). `GrainGradientView` and `LiquidMetalView` draw their first frame
+  as they go on screen and show it in the same transaction, so a screen
+  opens straight onto the grain and the metal, never a flat colour, outline
+  or fade. They hold Paper's frame 0 where `ShaderMotion` says: Reduce
+  Motion, Low Power Mode, thermal state serious or critical.
+- **Animated emoji never loop** (Kirill, for both apps). An animated emoji
+  or sticker (the Lottie art: state scenes, the boba, voice's mic) plays
+  once when it appears, holds its last frame, and plays once more on a
+  tap; with Reduce Motion it holds still. Draw every one with
+  `StateSceneView` (a `StateScene` case per file), never a bare
+  `LottieAnimationView`, and never set `.loop`. A row icon that is an
+  emoji sits on a tile like every other row's glyph, the tile's size (30)
+  where the tile goes and orange for the boba, at the row's top when the
+  row grows (`SettingsLayout`'s art row, `SupportBobaArt`).
+- **No pull to refresh** (Steve, for both apps), on any list or page. A
+  list stays current through its feed (events, a resync after a gap, a
+  read when it opens or the stream reconnects); a page reloads from its
+  header's button.
+- **Viewers in headers** (Steve, every client), on a team server's agent
+  conversations and Surface screens (`ViewersBarItem`, `ViewersFloat`,
+  `ViewersSlotView`; the store is `SyncEngine.viewers`, `Core/Viewers/`). The route is
+  happy-agent `API.md`'s Viewers: `PUT /v0/viewers/streams/:streamId`
+  and `viewers.updated` frames.
+  - A screen views its target while its slot is in a window; the app in
+    the background views nothing (`[]`). Every target shown goes in one
+    PUT, again every 15 s. A PUT whose answer was lost counts as applied,
+    so leaving after it still says `[]`. PUTs on one stream go one at a
+    time and are never cancelled (a cancelled body may still land after a
+    later `[]`); a new or closed stream retires the old one's pump, its
+    request cancelled and its answer ignored. A 404 hides the slot until the
+    next stream; its owner (`ViewersAvailability`), not the slot, watches
+    for that and for the bootstrap that makes it a team's (not loaded is
+    not standalone).
+  - Only an answer on this stream, for a target still on screen, is live.
+    Kept lists (reopened, reconnected, back from away) show nobody here:
+    whoever was is drawn as last seen then, until a fresh answer.
+  - The slot is 88 wide whenever it shows, so a header with nobody is
+    laid out as one with fifty. On a Surface it is a bar item beside the
+    others. In an agent conversation it is not in the bar, so the title's
+    capsule keeps the bar's middle: it floats under
+    the capsule, its faces centred (`ChatHeaderLayout.viewers`), and fades
+    in only while someone is here or was within ten minutes. Unseen, it
+    stays in the window, so the screen still views its target. Motion is Core Animation only (the ring's
+    breathing, the pop, the fades); faces are placed only on news or a
+    tier's change (`ViewerTiers.nextChange`).
+  - No haptic on an arrival: `Haptics` plays only for the person's own
+    acts.
 
 ## Record kinds: current vs retired
 
@@ -538,9 +706,9 @@ Linux test targets also run from Xcode: open `Package.swift` and use the
 
 | Variant | Configuration | Bundle id | Name |
 | --- | --- | --- | --- |
-| development | Debug | `com.slopus.happy.dev` | Happy v2 (dev) |
-| preview | Preview | `com.slopus.happy.preview` | Happy v2 (preview) |
-| production | Release | `com.ex3ndr.happy` | Happy v2 |
+| development | Debug | `com.slopus.happy.dev` | Happy (dev) |
+| preview | Preview | `com.slopus.happy.preview` | Happy (preview) |
+| production | Release | `com.ex3ndr.happy` | Happy |
 
 The bundle ids are the RN app's. Each variant has its own
 `App/Info-*.plist`. Those files are plain plists, because xtool doesn't
@@ -551,22 +719,55 @@ identical and checks the variant keys:
 - `HappyAppVariant`;
 - ATS: local networking everywhere, arbitrary loads outside production.
 
-Only production has entitlements (associated domains).
+Every variant asks for push (`aps-environment`) and claims Happy Cloud's
+invite links (`applinks:happybases.com`; docs/SERVER-SIGN-IN.md, "Invite
+links"). Production adds its other associated domains; development and
+preview add Sign in with Apple for Happy Cloud.
+Each variant has its own Google iOS client for Continue with Google:
+`HAPPY_GOOGLE_CLIENT` in `project.yml`'s Happy target, which the plists
+turn into `GIDClientID` and its reversed-client-ID URL scheme. xtool doesn't
+expand it, so an xtool build's Continue with Google fails at Google.
 
 ### Versioning
 
-This app uses a new versioning scheme, separate from happy-app's semver
-(`1.x.y`): **`vYYYY.MM.N`**, where `N` counts releases within that month,
-starting at 1 (e.g. `v2026.10.1`). The "v2" in the display names likewise
-tells it apart from the legacy RN app.
+The version is CalVer `YYYY.M.C`: the UTC year, the month without a
+leading zero, and a counter that starts at 1 each month (`2026.11.1`,
+`2026.9.3`). It is still three integers, as `CFBundleShortVersionString`
+wants, and sorts above the RN app's `1.x` and the first native `2.0.0`.
+All three variants (development, preview, production) carry the same
+version, and every build of it, preview or production, differs only by its
+build number. Production continues the existing `com.ex3ndr.happy` listing; dev
+and preview ship the same number on their own listings.
 
-- `CFBundleShortVersionString` must be integers only, so it holds the
-  version without the `v` (`2026.10.1`).
-- Bump it in all three `App/Info-*.plist` files, `MARKETING_VERSION` in
-  `project.yml` and the assertion in `AppConfigurationTests`.
-- `CFBundleVersion` (`CURRENT_PROJECT_VERSION`) stays the build number.
-- The version also goes out as `X-Happy-Client: ios/2026.10.1`. The
-  server uses it only for metrics labels.
+- The checked-in version is the upcoming release. `C` moves only when a
+  version is released publicly on the App Store; uploading to TestFlight,
+  production builds included, doesn't move it, so any number of builds of
+  2026.11.1 go up until 2026.11.1 is released. The next version is the
+  highest `C` this UTC month's release tags carry, plus one, else 1. A
+  month without a release restamps the version to the new month.
+- The build released publicly is tagged `native-ios-<version>-build<N>`
+  when it is released, never at upload (iOS counts on its own; Android has
+  its own tags). Uploads get no tag; their upload ID and binary SHA-256 go
+  in the release report. Tags of other schemes (`2.0.0`) don't count.
+- `node scripts/native-version.cjs next ios` prints the upcoming version
+  from the tags; `check ios` fails unless the checked-in version is it;
+  `set ios` writes it. Before any release build run `check ios`, and if it
+  fails, `set ios`, commit and land that on `main` first.
+- `set` writes `MARKETING_VERSION` in `project.yml`'s base settings (the
+  only one there; the Mac app and the App Clip read it too) and the copies
+  xtool needs because it doesn't expand `$(VARIABLES)`: the three
+  `App/Info-*.plist` files and `AppClip/project.yml`.
+  `AppConfigurationTests` fails unless they all match and the version is
+  CalVer.
+- `CFBundleVersion` (`CURRENT_PROJECT_VERSION`) stays the build number:
+  production's is set in `App/Info-Production.plist` and the Happy target's
+  Release settings; preview uploads let Xcode pick the next free one.
+- Settings › Version shows both, `2026.11.1 (160)`, as Android shows
+  `versionName (versionCode)`; outside production the variant follows
+  (`2026.11.1 (171) / preview`).
+- The version also goes out as `X-Happy-Client: ios/<version>` and in
+  `POST /v1/version` (the server's semver range `>=1.4.1` admits it). The
+  server uses the header only for metrics labels.
 
 ## Conventions
 
@@ -587,7 +788,10 @@ tells it apart from the legacy RN app.
 - Don't add a dependency without saying why in the PR. Current ones:
   - GRDB;
   - swift-crypto, Linux only;
-  - swift-asn1, which swift-crypto pulls in.
+  - swift-asn1, which swift-crypto pulls in;
+  - GoogleSignIn-iOS, iOS only, for Happy Cloud's Continue with Google
+    (with AppAuth, GTMAppAuth, gtm-session-fetcher and app-check, which it
+    pulls in).
 
 ## Workstreams
 

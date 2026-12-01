@@ -27,6 +27,7 @@ import com.slopus.happy.chat.markdown.MarkdownBlock
 import com.slopus.happy.chat.markdown.MarkdownSpan
 import com.slopus.happy.chat.markdown.SpanStyle
 import com.slopus.happy.chat.markdown.isHttpMarkdownLink
+import com.slopus.happy.references.HappyReferences
 import com.slopus.happy.ui.chat.MarkdownSpec
 import com.slopus.happy.ui.chat.MessageSpec
 import com.slopus.happy.ui.theme.AppMono
@@ -98,7 +99,8 @@ class ProseSource(val key: String, val kind: ProseKind, val text: String, val bl
  * TextLayoutBlocks: built off the main thread for [geometry], at
  * [available] pixels, into [segments] the row stacks. A [DrawnSegment] is
  * text and rules the row draws in one node; a [ComposedSegment] is a block
- * that stays a composable (code, tables, options, pictures, diagrams).
+ * that stays a composable (code, tables, options, pictures, diagrams,
+ * buttons).
  */
 @Immutable
 class Prose internal constructor(
@@ -197,8 +199,8 @@ private val LinkUnderline = ComposeSpanStyle(textDecoration = TextDecoration.Und
 
 /**
  * MarkdownView's RenderSpans for a drawn row: the same styles, http(s)
- * links as [LinkAnnotation.Url] (for hit tests and semantics) with their
- * underline as a style, since nothing applies a link's styles to a
+ * links and the app's own (Happy URLs, share links) as [LinkAnnotation.Url]
+ * (for hit tests and semantics) with their underline as a style, since nothing applies a link's styles to a
  * measured text but [androidx.compose.foundation.text.BasicText].
  */
 internal fun proseSpans(spans: List<MarkdownSpan>): AnnotatedString = buildAnnotatedString {
@@ -209,13 +211,24 @@ internal fun proseSpans(spans: List<MarkdownSpan>): AnnotatedString = buildAnnot
             fontFamily = if (SpanStyle.Code in span.styles) AppMono else null,
         )
         val url = span.url
-        if (url != null && isHttpMarkdownLink(url)) {
+        if (url != null && HappyReferences.mention(url)) {
+            // A person: in the strong face, opening nothing (desktop's MessageMention).
+            withStyle(style.copy(fontWeight = FontWeight.SemiBold)) { append(span.text) }
+        } else if (url != null && (isHttpMarkdownLink(url) || HappyReferences.opensInApp(url))) {
             withLink(LinkAnnotation.Url(url)) { withStyle(style.merge(LinkUnderline)) { append(span.text) } }
+        } else if (SpanStyle.Code in span.styles) {
+            // A long press on it takes it whole (desktop 3e08585d), not the word under the finger.
+            pushStringAnnotation(INLINE_CODE, "")
+            withStyle(style) { append(span.text) }
+            pop()
         } else {
             withStyle(style) { append(span.text) }
         }
     }
 }
+
+/** The annotation over an inline code span in a drawn row's text ([proseSpans]). */
+internal const val INLINE_CODE = "inline-code"
 
 /**
  * Lays rows' text out with Compose's own text engine ([TextMeasurer]), so a
@@ -318,7 +331,7 @@ internal class ProseBuilder(resolver: FontFamily.Resolver) {
             val line = geometry.px(1.dp)
             ProsePart(block, null, emptyList(), intArrayOf(margin, line), available, margin + line + margin)
         }
-        is MarkdownBlock.CodeBlock, is MarkdownBlock.Mermaid, is MarkdownBlock.Options, is MarkdownBlock.Table, is MarkdownBlock.Image -> null
+        is MarkdownBlock.CodeBlock, is MarkdownBlock.Mermaid, is MarkdownBlock.Options, is MarkdownBlock.Table, is MarkdownBlock.Image, is MarkdownBlock.Buttons -> null
     }
 
     /**

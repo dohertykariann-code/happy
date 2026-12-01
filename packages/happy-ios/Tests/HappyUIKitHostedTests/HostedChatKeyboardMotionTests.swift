@@ -23,7 +23,7 @@ private actor MotionComputer: AgentTransport {
     static func text(_ text: String) -> JSONValue { .object(["type": .string("text"), "text": .string(text)]) }
 
     static func message(_ id: String, role: String, _ content: [JSONValue]) -> JSONValue {
-        .object(["id": .string(id), "role": .string(role), "createdAt": .number(1), "metadata": .object([:]), "content": .array(content)])
+        MessageSchema.withUserFields(.object(["id": .string(id), "role": .string(role), "createdAt": .number(1), "metadata": .object([:]), "content": .array(content)]))
     }
 
     static let runs: [JSONValue] = (0..<40).map { index in
@@ -105,7 +105,7 @@ final class HostedChatKeyboardMotionTests: XCTestCase {
         return KeyboardMotionSampler(
             window: screen.window,
             composer: { screen.composer },
-            newestIdentity: { list.items.first { $0.identity.hasPrefix(prefix) }?.identity },
+            newestIdentity: { list.items.last { $0.identity.hasPrefix(prefix) }?.identity },
             row: { identity in list.items.firstIndex { $0.identity == identity }.flatMap(list.loadedItemView(at:)) }
         )
     }
@@ -176,7 +176,7 @@ final class HostedChatKeyboardMotionTests: XCTestCase {
         }
         window.layoutIfNeeded()
         let transcript = try XCTUnwrap(find(AgentChatUltraList.self, in: chat.view))
-        let loaded = try await until { chat.plans.count > 40 && transcript.list.loadedItemView(at: 0) != nil }
+        let loaded = try await until { chat.plans.count > 40 && transcript.list.newestLoadedView != nil }
         XCTAssertTrue(loaded, "the conversation never landed: \(chat.plans.count) rows")
         try await Task.sleep(for: .milliseconds(300))
         chat.view.layoutIfNeeded()

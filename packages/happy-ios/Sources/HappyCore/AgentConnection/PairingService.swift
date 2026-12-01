@@ -10,6 +10,34 @@ public struct AgentConnectionCredentials: Codable, Equatable, Sendable {
     public var publicUrl: String? = nil
     /// Missing on stored v1 credentials. V2 codes carry no Tailcat address.
     public var tailcatAvailable: Bool? = nil
+    /// A team server signed in to with OAuth rather than paired: its
+    /// `publicUrl` is the server, and there is no device or Tailcat address.
+    public var signIn: ServerSignInRecord? = nil
+
+    public init(address: String, port: UInt16, deviceID: String, deviceToken: String, publicUrl: String? = nil, tailcatAvailable: Bool? = nil, signIn: ServerSignInRecord? = nil) {
+        self.address = address; self.port = port; self.deviceID = deviceID; self.deviceToken = deviceToken
+        self.publicUrl = publicUrl; self.tailcatAvailable = tailcatAvailable; self.signIn = signIn
+    }
+
+    /// A signed-in server's: the token goes in at request time.
+    public static func server(_ origin: AgentOrigin, signIn: ServerSignInRecord) -> AgentConnectionCredentials {
+        AgentConnectionCredentials(address: "", port: 0, deviceID: "", deviceToken: "", publicUrl: origin.value, tailcatAvailable: false, signIn: signIn)
+    }
+}
+
+/// How a team server was signed in to, kept in the Keychain with the
+/// account: the method as discovered then (its refresh URL, client and
+/// resource are the only ones its refresh token is ever sent with), the
+/// grant, and who signed in.
+public struct ServerSignInRecord: Codable, Equatable, Sendable {
+    public var method: OAuthMethod
+    public var grant: OAuthGrant
+    /// The server's user ID for this person, once onboarded.
+    public var userId: String?
+
+    public init(method: OAuthMethod, grant: OAuthGrant, userId: String?) {
+        self.method = method; self.grant = grant; self.userId = userId
+    }
 }
 
 /// An unfinished handshake owns its tunnel and secrets, and stores nothing.
@@ -39,7 +67,7 @@ public actor PairingService {
         let body = try JSONSerialization.data(withJSONObject: ["commitment": CanonicalBase64URL.encode(crypto.commitment), "device": ["name": safeName.isEmpty ? "iPhone" : safeName, "platform": "ios"]])
         let response = try await transport.request(Self.route, credential: CanonicalBase64URL.encode(link.token), method: "POST", body: body)
         struct Started: Decodable { let handshakeId: String; let publicKey: String; let nonce: String; let expiresAt: Double }
-        let start: Started = try decode(response)
+        let start: Started = try decode(response, starting: true)
         guard CanonicalBase64URL.decode(start.handshakeId)?.count == 32,
               let key = CanonicalBase64URL.decode(start.publicKey), key.count == 32,
               let nonce = CanonicalBase64URL.decode(start.nonce), nonce.count == 32,
@@ -95,12 +123,20 @@ public actor PairingService {
         guard expiresAt > Date() else { throw PairingError.expired }
     }
 
-    private func decode<T: Decodable>(_ response: HTTP1Response) throws -> T {
-        if response.status == 401 { throw PairingError.expired }
-        guard response.status == 200 else { throw PairingError.invalidResponse }
+    /// `starting`: the code's own token's request. Refused while the code
+    /// has yet to run out (`checkActive` came first), its pairing was used.
+    private func decode<T: Decodable>(_ response: HTTP1Response, starting: Bool = false) throws -> T {
+        if response.status == 401 { throw starting ? PairingError.used : PairingError.expired }
+        guard response.status == 200 else {
+            // The server's own refusal when pairing is off there.
+            if (try? JSONDecoder().decode(Refusal.self, from: response.body))?.code == "unsupported" { throw PairingError.turnedOff }
+            throw PairingError.invalidResponse
+        }
         do { return try JSONDecoder().decode(T.self, from: response.body) }
         catch { throw PairingError.invalidResponse }
     }
+
+    private struct Refusal: Decodable { let code: String? }
 
     private struct Status: Decodable {
         let status: String; let deviceId: String?; let mac: String?

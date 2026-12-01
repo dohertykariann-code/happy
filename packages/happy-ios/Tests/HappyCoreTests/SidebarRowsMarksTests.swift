@@ -57,4 +57,21 @@ final class SidebarRowsMarksTests: XCTestCase {
         XCTAssertEqual(rows["odd"]?.mark, .placeholder(seed: "broken"))
         XCTAssertEqual(rows["feature"]?.mark, Row.Mark.none)
     }
+
+    /// A computer with a feed lists it first, above Artifacts, as desktop
+    /// does, its unread count beside it; one without lists none.
+    func testTheFeedRowCountsWhatIsUnread() throws {
+        let desktop = try JSONDecoder().decode(DesktopSnapshot.self, from: Data(Self.fixture.utf8))
+        XCTAssertFalse(SidebarRows.make(desktop, settings: [:]).contains { $0.targetKind == "feed" })
+        let labels = SidebarRows.make(desktop, settings: [:], feed: .init(unread: 3)).map(\.label)
+        XCTAssertEqual(Array(labels.prefix(2)), ["Activity", "Artifacts"])
+        let row = try XCTUnwrap(SidebarRows.make(desktop, settings: [:], feed: .init(unread: 3)).first { $0.targetKind == "feed" })
+        XCTAssertEqual(row.id, "direct:feed")
+        XCTAssertEqual(row.mark, .glyph("feed"))
+        XCTAssertEqual(row.count, 3)
+        XCTAssertTrue(row.unread)
+        let read = try XCTUnwrap(SidebarRows.make(desktop, settings: [:], feed: .init(unread: 0)).first { $0.targetKind == "feed" })
+        XCTAssertNil(read.count)
+        XCTAssertFalse(read.unread)
+    }
 }

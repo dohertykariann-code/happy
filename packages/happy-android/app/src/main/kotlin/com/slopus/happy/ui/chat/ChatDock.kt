@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -40,10 +41,11 @@ import com.slopus.happy.ui.attachments.ComposerAttachmentStrip
 import com.slopus.happy.ui.attachments.hasComposerImages
 import com.slopus.happy.ui.autocomplete.ComposerSuggestions
 import com.slopus.happy.ui.autocomplete.rememberComposerAutocomplete
+import com.slopus.happy.ui.components.rememberReduceMotion
+import com.slopus.happy.ui.conversation.LocalSendFlight
 import com.slopus.happy.ui.layout.CenteredInputWidth
 import com.slopus.happy.ui.theme.HappyTheme
 import com.slopus.happy.ui.usage.ComposerUsageRow
-import com.slopus.happy.ui.voice.rememberVoiceAction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -94,6 +96,7 @@ internal fun ChatDock(
     modifier: Modifier,
     composerModifier: Modifier,
     autoFocus: Boolean = false,
+    placeholder: String? = null,
 ) {
     Column(modifier.testTag(ChatScreenTags.DOCK).fillMaxWidth()) {
         if (inactiveHint != null) {
@@ -109,7 +112,7 @@ internal fun ChatDock(
         }
         // On the column with no inset of its own: the bar keeps its 16, on the messages' keyline.
         if (activityBar != null) AnimatedFade(showDetails) { CenteredInputWidth(horizontalPadding = 0.dp) { activityBar() } }
-        ChatComposerFor(state, session, draft, actions, now, modes, showDetails, onPanelPositioned, composerModifier, autoFocus)
+        ChatComposerFor(state, session, draft, actions, now, modes, showDetails, onPanelPositioned, composerModifier, autoFocus, placeholder)
     }
 }
 
@@ -133,6 +136,7 @@ private fun ChatComposerFor(
     onPanelPositioned: ((LayoutCoordinates) -> Unit)?,
     modifier: Modifier,
     autoFocus: Boolean,
+    placeholder: String?,
 ) {
     val sessionState = state.sessionState
     val metadata = session.metadata
@@ -142,21 +146,23 @@ private fun ChatComposerFor(
     var aborting by remember { mutableStateOf(false) }
     // A local acknowledgement: the status update can trail the abort RPC.
     var stopRequested by remember { mutableStateOf(false) }
+    var focusAsks by remember { mutableIntStateOf(0) }
     LaunchedEffect(showAbort) { if (!showAbort) stopRequested = false }
     val canAbort = sessionState != SessionState.Disconnected && metadata.rigCanAbort() && !stopRequested
     val blocked = session.isRig && state.thinking && metadata?.capabilities?.steering != true
-    val voiceAction = if (state.session != null) rememberVoiceAction(session.id, sessionState != SessionState.Disconnected) else null
     val primary = resolvePrimaryAction(
         hasContent = draft.isNotBlank() || hasComposerImages(),
         showAbort = showAbort,
         canAbort = canAbort,
         blocked = blocked,
-        canVoice = voiceAction != null,
     )
-    val autocomplete = rememberComposerAutocomplete(draft, actions.onDraftChange)
+    val autocomplete = rememberComposerAutocomplete(draft, onTextChange = actions.onDraftChange)
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val panelShake = rememberShake()
+    val flight = LocalSendFlight.current
+    val reduceMotion = rememberReduceMotion()
+    val pictures = hasComposerImages()
     val primaryShake = rememberShake()
     fun abort() {
         if (aborting) return
@@ -187,6 +193,8 @@ private fun ChatComposerFor(
         // A chat with no session yet (being started) has no status to tell.
         status = if (state.session != null) rememberComposerStatus(sessionState, state.activeAt, now) else null,
         autoFocus = autoFocus,
+        placeholder = placeholder,
+        focusAsks = focusAsks,
         primary = primary,
         aborting = aborting,
         onPrimary = {
@@ -202,7 +210,6 @@ private fun ChatComposerFor(
                     actions.onSend(draft)
                 }
                 PrimaryAction.Idle -> Unit
-                PrimaryAction.Voice -> { haptics.light(); voiceAction?.invoke() }
             }
         },
         modifier = modifier,
@@ -216,6 +223,7 @@ private fun ChatComposerFor(
                     caption = draft,
                     onCaptionChange = actions.onDraftChange,
                     onSend = { latestSend(latestDraft) },
+                    onAttached = { focusAsks++ },
                 )
                 ComposerModeChips(modes, metadata, actions.onModeChange, Modifier.weight(1f))
             }
@@ -228,6 +236,8 @@ private fun ChatComposerFor(
         },
         panelShake = panelShake,
         primaryShake = primaryShake,
+        // A message sent alone flies to its row; pictures come in with theirs (iOS 3c24acf5c).
+        flight = flight?.takeIf { !pictures && !reduceMotion },
         bottom = { ComposerUsageRow(state.snapshot.usage, session.agentState?.usageLimits) },
     )
 }

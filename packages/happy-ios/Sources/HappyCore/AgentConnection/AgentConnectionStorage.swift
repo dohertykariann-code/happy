@@ -23,6 +23,13 @@ public struct AgentConnection: Codable, Equatable, Sendable, Identifiable {
     public var revoked: Bool = false
     public var status: ConnectionStatus = .paused
     public var addedAt: Date
+    /// The team server's origin when this is a sign-in, not a pairing. A
+    /// revoked one needs signing in again rather than pairing.
+    public var server: String? = nil
+    /// The installation's health `instanceId`, once read: what an instance
+    /// link (`happy://<instanceId>/…`) must name to open here. Older
+    /// daemons have none.
+    public var instanceId: String? = nil
 
     public init(id: String, name: String, addedAt: Date = Date()) {
         self.id = id; self.name = name; self.addedAt = addedAt
@@ -47,15 +54,30 @@ public struct KeychainAgentConnectionCredentialStore: AgentConnectionCredentialS
         var result: [String: AgentConnectionCredentials] = [:]
         for id in try backend.accounts(service: Self.service) {
             guard let data = try backend.copyData(query(id)),
-                  let value = try? JSONDecoder().decode(AgentConnectionCredentials.self, from: data),
-                  value.port > 0, !value.address.isEmpty, !value.deviceID.isEmpty,
-                  CanonicalBase64URL.decode(value.deviceToken)?.count == 32 else { continue }
+                  let value = try? JSONDecoder().decode(AgentConnectionCredentials.self, from: data) else { continue }
+            if value.signIn != nil {
+                guard let url = value.publicUrl, (try? AgentOrigin(url)) != nil else { continue }
+            } else {
+                guard value.port > 0, !value.address.isEmpty, !value.deviceID.isEmpty,
+                      CanonicalBase64URL.decode(value.deviceToken)?.count == 32 else { continue }
+            }
             result[id] = value
         }
         return result
     }
+    /// A team server's refresh token stays on this device and in this app:
+    /// readable after the first unlock (so a refresh works in the
+    /// background), never synced to iCloud Keychain, never restored to or
+    /// migrated onto another device, and rewritten that way when an older
+    /// item had looser protection.
     public func save(_ credentials: AgentConnectionCredentials, id: String) throws {
         let data = try JSONEncoder().encode(credentials)
+        if credentials.signIn != nil {
+            if try backend.add(query(id), data: data, accessibility: .afterFirstUnlockThisDeviceOnly) == .duplicate {
+                try backend.update(query(id), data: data, accessibility: .afterFirstUnlockThisDeviceOnly)
+            }
+            return
+        }
         if try backend.add(query(id), data: data, accessibility: .whenUnlocked) == .duplicate { try backend.update(query(id), data: data) }
     }
     public func remove(id: String) throws { try backend.removeAccount(query(id)) }
@@ -64,17 +86,19 @@ public struct KeychainAgentConnectionCredentialStore: AgentConnectionCredentialS
 /// No direct secret is written to disk or to the RN-compatible item. Reading
 /// all Keychain items must succeed before missing accounts are reconciled.
 actor AgentConnectionStorage {
-    struct Registry: Codable { var accounts: [AgentConnection] = []; var activeID: String? }
+    /// `left`: the person left every connection (`AgentConnections.left`).
+    struct Registry: Codable { var accounts: [AgentConnection] = []; var activeID: String?; var left: Bool? }
+    static let fileName = "direct-accounts.json"
     private let credentials: any AgentConnectionCredentialStore
     private var file: URL?
     private var registry = Registry()
     private var read = false
     init(credentials: any AgentConnectionCredentialStore, directory: URL?) {
         self.credentials = credentials
-        file = directory?.appendingPathComponent("direct-accounts.json")
+        file = directory?.appendingPathComponent(Self.fileName)
     }
-    func configureDirectory(_ directory: URL?) { file = directory?.appendingPathComponent("direct-accounts.json") }
-    func load(hiding: Set<String> = []) throws -> (accounts: [AgentConnection], activeID: String?, credentials: [String: AgentConnectionCredentials]) {
+    func configureDirectory(_ directory: URL?) { file = directory?.appendingPathComponent(Self.fileName) }
+    func load(hiding: Set<String> = []) throws -> (accounts: [AgentConnection], activeID: String?, left: Bool, credentials: [String: AgentConnectionCredentials]) {
         var values = try credentials.all().filter { !hiding.contains($0.key) }
         // The Keychain outlives the app; the registry beside it doesn't. A
         // credential with no registry is from an install since deleted,
@@ -92,12 +116,12 @@ actor AgentConnectionStorage {
         if !registry.accounts.contains(where: { $0.id == registry.activeID }) { registry.activeID = nil }
         for index in registry.accounts.indices { registry.accounts[index].status = registry.accounts[index].revoked ? .revoked : .paused }
         try persist()
-        return (registry.accounts, registry.activeID, values)
+        return (registry.accounts, registry.activeID, registry.left == true, values)
     }
-    func add(_ account: AgentConnection, credentials value: AgentConnectionCredentials) throws {
+    func add(_ account: AgentConnection, credentials value: AgentConnectionCredentials, select: Bool = true) throws {
         try credentials.save(value, id: account.id)
         registry.accounts.removeAll { $0.id == account.id }; registry.accounts.append(account)
-        registry.activeID = account.id
+        if select { registry.activeID = account.id; registry.left = nil }
         try persist()
     }
     func update(_ account: AgentConnection) throws {
@@ -108,7 +132,11 @@ actor AgentConnectionStorage {
         guard registry.accounts.contains(where: { $0.id == id }) else { throw CancellationError() }
         try credentials.save(value, id: id)
     }
-    func select(_ id: String?) throws { registry.activeID = id; try persist() }
+    func select(_ id: String?, leaving: Bool = false) throws {
+        registry.activeID = id
+        if id != nil { registry.left = nil } else if leaving { registry.left = true }
+        try persist()
+    }
     func remove(_ id: String) throws {
         try credentials.remove(id: id)
         // A removal finished at launch can come before `load`: the saved

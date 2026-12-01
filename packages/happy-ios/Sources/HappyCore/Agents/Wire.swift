@@ -119,9 +119,35 @@ extension AgentWire {
 
     public struct Health: Equatable, Sendable, Codable {
         public struct Capabilities: Equatable, Sendable, Codable {
-            public var sidebarOperations: Bool?
             public var sidebarProposals: Bool?
             public var sidebarAttachments: Bool?
+            /// `PUT /v0/environment` and `deviceId` on sends (API.md, "User environment").
+            public var userEnvironment: Bool?
+            /// The plugin routes (`/v0/plugins`); missing is none.
+            public var plugins: Bool?
+            /// The pipeline routes (`/v0/pipelines`, `/v0/pipeline-runs`); missing is none.
+            public var pipelines: Bool?
+            /// Feature plugins, `GET /v0/features` and `features.updated`;
+            /// missing is every feature available.
+            public var features: Bool?
+            /// Saves Gen UI secret actions' forms
+            /// (`POST /v0/artifacts/:id/versions/:n/actions`); missing is none.
+            public var artifactSecretActions: Bool?
+            /// Gen UI action results: `plugin` elements submitted once set up,
+            /// and what each submission came to carried by the message the
+            /// origin agent is told with (`metadata.genUiAction`); missing is none.
+            public var artifactActionResults: Bool?
+            /// Todo lists, rich documents and calendars made as artifacts
+            /// (`POST /v0/artifacts` with no files); missing is none.
+            public var collaborativeArtifacts: Bool?
+            /// An artifact's picture (`/v0/artifacts/:id/image`); missing is none.
+            public var artifactImages: Bool?
+            /// The computer's own System Monitor (`GET /v0/system-monitor`);
+            /// missing is read from a `system_monitor` Surface, if any.
+            public var hostSystemMonitor: Bool?
+            /// `message.partial` while text streams, at most every 5 s;
+            /// missing is none, and a missed delta is read for at once.
+            public var messagePartials: Bool?
         }
         public var ready: Bool
         public var capabilities: Capabilities?
@@ -247,6 +273,18 @@ extension AgentWire {
         public var avatar: Avatar?
         public var version: String?
         public var agent: Agent?
+        /// A Happy Cloud bot's: `shared` or `personal` (`BotKind`), nil
+        /// from a daemon. Independent of `isAdmin`: any kind may be admin.
+        public var kind: String?
+        public var isAdmin: Bool?
+        /// The reader may change its name, picture and instructions.
+        public var editable: Bool?
+        /// A personal bot's own instructions, sent only to those who may edit them.
+        public var instructions: String?
+        /// A personal bot's deployed definition, counting from 1.
+        public var revision: Int?
+
+        enum CodingKeys: String, CodingKey { case id, name, systemKey, status, avatar, version, agent, kind, isAdmin, editable, instructions, revision }
     }
 
     public struct Task: Equatable, Sendable, Codable {
@@ -302,20 +340,24 @@ extension AgentWire {
         public var type: String
         public var name: String
         public var version: String?
+        /// A vault's on a Happy Cloud server: what the person may do in it
+        /// (`none`, `read`, `write`), and whether it is the Policy vault.
+        public var access: String?
+        public var policyVault: Bool?
+        /// When it last changed (ms since 1970): what breaks search's ties.
+        public var updatedAt: Double?
 
-        public init(id: String, type: String, name: String, version: String? = nil) {
+        public init(id: String, type: String, name: String, version: String? = nil, access: String? = nil, policyVault: Bool? = nil, updatedAt: Double? = nil) {
             self.id = id
             self.type = type
             self.name = name
             self.version = version
+            self.access = access
+            self.policyVault = policyVault
+            self.updatedAt = updatedAt
         }
-    }
 
-    public struct Todo: Equatable, Sendable, Codable, Identifiable {
-        public var id: String
-        public var text: String
-        /// `active`, `completed` or `deleted`.
-        public var status: String
+        public var vaultAccess: VaultAccess { VaultAccess(access: access, policyVault: policyVault) }
     }
 
     public struct Mode: Equatable, Sendable, Codable {
@@ -367,6 +409,8 @@ extension AgentWire {
         public var items: [MediaItem]?
         /// `columns` or a `tree`, kept as sent; `MediaLayout` reads it.
         public var layout: JSONValue?
+        /// A direct `gen_ui` result: the compiled document, not an artifact reference.
+        public var document: JSONValue?
         public var artifactId: String?
         public var artifactType: String?
         public var title: String?
@@ -384,6 +428,24 @@ extension AgentWire {
         public var operations: [Operation]?
         public var files: [DiffFile]?
         public var model: SpawnModel?
+        /// An `exec_command`'s bounded output, once it completed.
+        public var output: String?
+        /// A `search`'s `web` or `x`, and the sources it drew from.
+        public var target: String?
+        public var sources: [Source]?
+        /// A `file_diff`'s files beyond the daemon's limit.
+        public var omittedFiles: Int?
+        /// An `agent_spawn`'s child, once made.
+        public var agentId: String?
+        /// A `compaction`'s context before and after, as desktop's
+        /// projection carries them; the phone makes this presentation from
+        /// the service message's compaction block.
+        public var tokensBefore: Double?
+        public var tokensAfter: Double?
+        private enum CodingKeys: String, CodingKey {
+            case type, items, layout, document, artifactId, artifactType, title, version, shows, command, input, query, operations, files, model, output
+            case target, sources, omittedFiles, agentId, tokensBefore, tokensAfter
+        }
 
         /// One `exploration` step: `list` a `target`, `read` a `name`, or
         /// `search` by `command`, with its `query` and `path` when known.
@@ -400,28 +462,76 @@ extension AgentWire {
             }
         }
 
-        /// A `file_diff` file, without its hunks: `kind` is `add`,
-        /// `delete` or `update`.
+        /// A `file_diff` file: `kind` is `add`, `delete` or `update`;
+        /// `added` and `deleted` count the whole file, `omittedLines` what
+        /// its hunks left out.
         public struct DiffFile: Equatable, Sendable, Codable {
             public var path: String
             public var kind: String
             public var added: Int?
             public var deleted: Int?
+            public var hunks: [Hunk]?
+            public var language: String?
+            public var omittedLines: Int?
 
-            public init(path: String, kind: String, added: Int? = nil, deleted: Int? = nil) {
+            public init(path: String, kind: String, added: Int? = nil, deleted: Int? = nil, hunks: [Hunk]? = nil, language: String? = nil, omittedLines: Int? = nil) {
                 self.path = path; self.kind = kind; self.added = added; self.deleted = deleted
+                self.hunks = hunks; self.language = language; self.omittedLines = omittedLines
+            }
+        }
+
+        /// A run of diff lines; a start is one-based, zero for the side a
+        /// whole-file add or delete lacks.
+        public struct Hunk: Equatable, Sendable, Codable {
+            public var oldStart: Int
+            public var newStart: Int
+            public var lines: [Line]
+
+            public init(oldStart: Int, newStart: Int, lines: [Line]) {
+                self.oldStart = oldStart; self.newStart = newStart; self.lines = lines
+            }
+        }
+
+        /// `context`, `add` or `delete`.
+        public struct Line: Equatable, Sendable, Codable {
+            public var kind: String
+            public var text: String
+
+            public init(kind: String, text: String) {
+                self.kind = kind; self.text = text
             }
         }
 
         public struct SpawnModel: Equatable, Sendable, Codable {
             public var name: String
+            public var modelId: String?
+            public var providerId: String?
+
+            public init(name: String, modelId: String? = nil, providerId: String? = nil) {
+                self.name = name; self.modelId = modelId; self.providerId = providerId
+            }
+        }
+
+        /// One source a search drew from.
+        public struct Source: Equatable, Sendable, Codable {
+            public var title: String
+            public var url: String
+
+            public init(title: String, url: String) {
+                self.title = title; self.url = url
+            }
         }
 
         public init(type: String, items: [MediaItem]? = nil, layout: JSONValue? = nil, artifactId: String? = nil, artifactType: String? = nil, title: String? = nil, version: Int? = nil, shows: String? = nil,
-                    command: String? = nil, input: String? = nil, query: String? = nil, operations: [Operation]? = nil, files: [DiffFile]? = nil, model: SpawnModel? = nil) {
+                    command: String? = nil, input: String? = nil, query: String? = nil, operations: [Operation]? = nil, files: [DiffFile]? = nil, model: SpawnModel? = nil,
+                    tokensBefore: Double? = nil, tokensAfter: Double? = nil,
+                    output: String? = nil, target: String? = nil, sources: [Source]? = nil, omittedFiles: Int? = nil, agentId: String? = nil, document: JSONValue? = nil) {
             self.type = type; self.items = items; self.layout = layout; self.artifactId = artifactId; self.artifactType = artifactType
+            self.document = document
             self.title = title; self.version = version; self.shows = shows
             self.command = command; self.input = input; self.query = query; self.operations = operations; self.files = files; self.model = model
+            self.tokensBefore = tokensBefore; self.tokensAfter = tokensAfter
+            self.output = output; self.target = target; self.sources = sources; self.omittedFiles = omittedFiles; self.agentId = agentId
         }
     }
 
@@ -429,13 +539,19 @@ extension AgentWire {
         case text(String)
         case reasoning(String)
         case image(mimeType: String, data: String)
-        /// A tool call: its row, and what it showed the person. Only a
-        /// question (`request_user_input`) keeps its raw `arguments` and
-        /// result `output`, which say what was asked and answered.
-        case toolCall(id: String, name: String, status: String, presentation: Presentation?, arguments: JSONValue? = nil, output: String? = nil)
+        /// A file a person attached, by its attachment; never its bytes.
+        case file(FileBlock)
+        /// A tool call: its row, and what it showed the person. A question
+        /// (`request_user_input`) keeps its raw `arguments` and result
+        /// `output`, which say what was asked and answered. A call whose
+        /// presentation doesn't carry what it did keeps its raw `arguments`
+        /// and `result` too, bounded (`ToolRaw`), for its own screen.
+        case toolCall(id: String, name: String, status: String, presentation: Presentation?, arguments: JSONValue? = nil, output: String? = nil, result: JSONValue? = nil, review: ToolReview? = nil)
+        /// One context compaction, inside a service message.
+        case compaction(Compaction)
         case unknown(String)
 
-        enum CodingKeys: String, CodingKey { case type, text, mimeType, data, id, name, status, presentation, arguments, result }
+        enum CodingKeys: String, CodingKey { case type, text, mimeType, data, id, name, status, presentation, arguments, result, elevated, review }
         enum ResultKeys: String, CodingKey { case output }
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -448,17 +564,34 @@ extension AgentWire {
                 if let mimeType = try? container.decode(String.self, forKey: .mimeType), let data = try? container.decode(String.self, forKey: .data) {
                     self = .image(mimeType: mimeType, data: data)
                 } else { self = .unknown(type) }
+            case "file": self = (try? FileBlock(from: decoder)).map(Block.file) ?? .unknown(type)
             case "tool_call":
                 let name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
                 let asks = name == Question.toolName
+                var presentation = try? container.decodeIfPresent(Presentation.self, forKey: .presentation)
+                // A newer server's presentation is none here: a plain tool call.
+                if let type = presentation?.type, !MessageSchema.knownPresentations.contains(type) {
+                    MessageSchema.report(unknownPresentation: type)
+                    presentation = nil
+                }
+                let keepsRaw = ToolRaw.keeps(name: name, presentation: presentation?.type)
                 let result = asks ? try? container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result) : nil
+                let rawArguments = asks || keepsRaw
+                    ? (try? container.decodeIfPresent(JSONValue.self, forKey: .arguments)) ?? nil
+                    : (try? ToolSummary.compactArguments(name: name, from: container.superDecoder(forKey: .arguments))) ?? nil
+                let rawResult = keepsRaw ? (try? container.decodeIfPresent(JSONValue.self, forKey: .result)) ?? nil : nil
+                var review = try? container.decodeIfPresent(ToolReview.self, forKey: .review)
+                review?.elevated = (try? container.decodeIfPresent(Bool.self, forKey: .elevated)) ?? nil
                 self = .toolCall(
                     id: try container.decode(String.self, forKey: .id), name: name,
                     status: try container.decodeIfPresent(String.self, forKey: .status) ?? "running",
-                    presentation: try? container.decodeIfPresent(Presentation.self, forKey: .presentation),
-                    arguments: asks ? (try? container.decodeIfPresent(JSONValue.self, forKey: .arguments)) ?? nil : nil,
-                    output: (try? result?.decodeIfPresent(String.self, forKey: .output)) ?? nil
+                    presentation: presentation,
+                    arguments: asks ? rawArguments : rawArguments.map { ToolRaw.bounded($0) },
+                    output: (try? result?.decodeIfPresent(String.self, forKey: .output)) ?? nil,
+                    result: rawResult.map { ToolRaw.bounded($0) },
+                    review: review ?? nil
                 )
+            case "compaction": self = .compaction(try Compaction(from: decoder))
             default: self = .unknown(type)
             }
         }
@@ -469,16 +602,119 @@ extension AgentWire {
             case .reasoning(let text): try container.encode("reasoning", forKey: .type); try container.encode(text, forKey: .text)
             case .image(let mimeType, let data):
                 try container.encode("image", forKey: .type); try container.encode(mimeType, forKey: .mimeType); try container.encode(data, forKey: .data)
-            case .toolCall(let id, let name, let status, let presentation, let arguments, let output):
+            case .file(let file):
+                try container.encode("file", forKey: .type)
+                try file.encode(to: encoder)
+            case .toolCall(let id, let name, let status, let presentation, let arguments, let output, let result, let review):
                 try container.encode("tool_call", forKey: .type); try container.encode(id, forKey: .id); try container.encode(name, forKey: .name)
                 try container.encode(status, forKey: .status); try container.encodeIfPresent(presentation, forKey: .presentation)
                 try container.encodeIfPresent(arguments, forKey: .arguments)
-                if let output {
+                if let result {
+                    try container.encode(result, forKey: .result)
+                } else if let output {
                     var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
                     try result.encode(output, forKey: .output)
                 }
+                if let review {
+                    try container.encode(review, forKey: .review)
+                    try container.encodeIfPresent(review.elevated, forKey: .elevated)
+                }
+            case .compaction(let compaction):
+                try container.encode("compaction", forKey: .type)
+                try compaction.encode(to: encoder)
             case .unknown(let type): try container.encode(type, forKey: .type)
             }
+        }
+    }
+
+    /// A `compaction` block: `running`, then `completed` or `failed` once.
+    /// `tokensAfter` comes with the first inference after it.
+    public struct Compaction: Equatable, Sendable, Codable {
+        public var status: String
+        public var trigger: String?
+        public var tokensBefore: Double?
+        public var tokensAfter: Double?
+        public var failureReason: String?
+
+        public init(status: String, trigger: String? = nil, tokensBefore: Double? = nil, tokensAfter: Double? = nil, failureReason: String? = nil) {
+            self.status = status; self.trigger = trigger; self.tokensBefore = tokensBefore; self.tokensAfter = tokensAfter; self.failureReason = failureReason
+        }
+    }
+
+    /// What the automatic reviewer decided about a call (`review`), with
+    /// whether it ran with temporary Full access (`elevated`): `allowed`
+    /// or `denied` with a risk and how strongly the person asked for it,
+    /// or `unproven` (`timed_out`, `unavailable`).
+    public struct ToolReview: Equatable, Sendable, Codable {
+        public var outcome: String
+        public var reason: String?
+        public var risk: String?
+        public var userAuthorization: String?
+        public var kind: String?
+        /// The block's own `elevated`, carried here so the pair stays one.
+        public var elevated: Bool?
+
+        enum CodingKeys: String, CodingKey { case outcome, reason, risk, userAuthorization, kind }
+
+        public init(outcome: String, reason: String? = nil, risk: String? = nil, userAuthorization: String? = nil, kind: String? = nil, elevated: Bool? = nil) {
+            self.outcome = outcome; self.reason = reason; self.risk = risk; self.userAuthorization = userAuthorization; self.kind = kind; self.elevated = elevated
+        }
+    }
+
+    /// One command the agent offers after a `/` (`slashCommands` on every
+    /// focused agent response, `agent.slash_commands.updated`). `name` has
+    /// no slash; `kind` (`skill`, `compaction`, …) is for showing only.
+    public struct SlashCommand: Equatable, Sendable, Codable {
+        public struct Image: Equatable, Sendable, Codable {
+            public var thumbhash: String
+            public init(thumbhash: String) { self.thumbhash = thumbhash }
+        }
+
+        public var name: String
+        public var hasArguments: Bool
+        public var description: String
+        public var kind: String?
+        /// Its picture's thumbhash; the bytes are `imagePath`'s.
+        public var image: Image?
+
+        public init(name: String, hasArguments: Bool, description: String, kind: String? = nil, image: Image? = nil) {
+            self.name = name; self.hasArguments = hasArguments; self.description = description; self.kind = kind; self.image = image
+        }
+
+        public var isSkill: Bool { kind == "skill" }
+
+        /// `GET /v0/agents/:agentId/slash-commands/:name/image`.
+        public func imagePath(agentId: String) -> String {
+            "/v0/agents/\(AgentClient.escape(agentId))/slash-commands/\(AgentClient.escape(name))/image"
+        }
+
+        /// A catalog as sent, one that can't be read left out.
+        static func catalog(_ value: JSONValue?) -> [SlashCommand]? {
+            guard let list = value?.arrayValue else { return nil }
+            return list.compactMap { entry in
+                guard let data = try? JSONEncoder().encode(entry) else { return nil }
+                return try? JSONDecoder().decode(SlashCommand.self, from: data)
+            }
+        }
+    }
+
+    /// A tool a user message asks Happy Agent to run before inference
+    /// (`tool_call_request`): how a skill command loads its skill.
+    public struct ToolCallRequest: Equatable, Sendable, Codable {
+        public var name: String
+        public var arguments: [String: String]
+
+        public init(name: String, arguments: [String: String]) {
+            self.name = name; self.arguments = arguments
+        }
+
+        /// Desktop's skill command (aa8a2529): `read_skill` for the skill named.
+        public static func readSkill(_ name: String) -> ToolCallRequest {
+            ToolCallRequest(name: "read_skill", arguments: ["name": name])
+        }
+
+        var json: JSONValue {
+            .object(["type": .string("tool_call_request"), "name": .string(name), "arguments": .object(arguments.mapValues(JSONValue.string))])
         }
     }
 
@@ -494,8 +730,11 @@ extension AgentWire {
         /// failure (`failure`), kept as sent; `Failure` reads them.
         public var error: JSONValue?
         public var failure: JSONValue?
-
-        public init(id: String, role: String, createdAt: Double, content: [Block], status: String? = nil, runId: String? = nil, metadata: MessageMetadata? = nil, error: JSONValue? = nil, failure: JSONValue? = nil) {
+        /// Why a message that doesn't match the protocol schema
+        /// (`MessageSchema`) can't be shown; it then has no content and is
+        /// one placeholder row. The payload itself is never kept.
+        public var unreadable: String?
+        public init(id: String, role: String, createdAt: Double, content: [Block], status: String? = nil, runId: String? = nil, metadata: MessageMetadata? = nil, error: JSONValue? = nil, failure: JSONValue? = nil, unreadable: String? = nil) {
             self.id = id
             self.role = role
             self.createdAt = createdAt
@@ -505,19 +744,133 @@ extension AgentWire {
             self.metadata = metadata
             self.error = error
             self.failure = failure
+            self.unreadable = unreadable
+        }
+
+        enum CodingKeys: String, CodingKey { case id, role, createdAt, content, status, runId, metadata, error, failure, unreadable }
+
+        /// What decodes messages the phone kept itself (`userInfo`): read as
+        /// they were written, a placeholder staying one, never checked
+        /// again. What it keeps leaves out fields the schema asks of a
+        /// message from the server (a person's `mode`, `delivery`).
+        public static let stored = CodingUserInfoKey(rawValue: "app.happy.message.stored")!
+
+        /// The ID of a placeholder for a message that came without one of
+        /// its own, until where it came is known (`localId(_:at:)`). Never
+        /// sent back to the server, as a cursor or in a path.
+        static let localPrefix = "local:unreadable"
+
+        /// Whether `id` is one this app made for a placeholder.
+        public static func isLocal(_ id: String) -> Bool { id.hasPrefix(localPrefix) }
+
+        /// `messages` with each placeholder that had no ID of its own named
+        /// by where it came: `place` (a run, the pending list, an event's
+        /// cursor) and its index there, so two never share one.
+        static func localIds(_ messages: [Message], at place: String) -> [Message] {
+            messages.enumerated().map { index, message in
+                guard message.id == localPrefix else { return message }
+                var named = message
+                named.id = "\(localPrefix):\(place):\(index)"
+                MessageSchema.report(messageId: named.id, summary: named.unreadable ?? "", detail: "no id")
+                return named
+            }
+        }
+
+        /// Never throws: a message from the server that fails the schema, or
+        /// can't be read, is a placeholder in its place, so a page or an
+        /// event never loses the messages beside it. One the phone kept
+        /// (`stored`) is read as it was written.
+        public init(from decoder: Decoder) throws {
+            let stored = decoder.userInfo[Self.stored] as? Bool == true
+            do {
+                if !stored { try MessageSchema.check(decoder) }
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                id = try container.decode(String.self, forKey: .id)
+                role = try container.decode(String.self, forKey: .role)
+                createdAt = try container.decode(Double.self, forKey: .createdAt)
+                unreadable = stored ? try container.decodeIfPresent(String.self, forKey: .unreadable) : nil
+                content = try container.decode([Block].self, forKey: .content)
+                status = try container.decodeIfPresent(String.self, forKey: .status)
+                runId = try container.decodeIfPresent(String.self, forKey: .runId)
+                metadata = try container.decodeIfPresent(MessageMetadata.self, forKey: .metadata)
+                error = try container.decodeIfPresent(JSONValue.self, forKey: .error)
+                failure = try container.decodeIfPresent(JSONValue.self, forKey: .failure)
+            } catch {
+                let container = try? decoder.container(keyedBy: CodingKeys.self)
+                // Named where it came from (`localIds`) when it has no ID of its own.
+                id = ((try? container?.decodeIfPresent(String.self, forKey: .id)) ?? nil) ?? Self.localPrefix
+                let role = ((try? container?.decodeIfPresent(String.self, forKey: .role)) ?? nil) ?? "agent"
+                self.role = MessageSchema.roles.contains(role) ? role : "agent"
+                createdAt = ((try? container?.decodeIfPresent(Double.self, forKey: .createdAt)) ?? nil) ?? 0
+                content = []
+                status = nil
+                runId = nil
+                metadata = nil
+                self.error = nil
+                failure = nil
+                let summary = MessageSchema.summary(error, under: decoder.codingPath.count)
+                unreadable = summary
+                // A placeholder without an ID is logged where it is named.
+                if id != Self.localPrefix { MessageSchema.report(messageId: id, summary: summary, detail: MessageSchema.detail(error, under: decoder.codingPath.count)) }
+            }
         }
     }
 
     /// A message's public provenance (`metadata`): the agent that sent a
     /// message the daemon wrote on its behalf, and that agent's one line on
-    /// what it is.
+    /// what it is; on a team's computer, the member who wrote a person's
+    /// message (`userId`, named by `GET /v0/users`); on the notice a cluster
+    /// gives the agent that started a pipeline run once it ends, that run.
     public struct MessageMetadata: Equatable, Sendable, Codable {
         public var senderAgentId: String?
         public var senderAgentExplanation: String?
+        public var userId: String?
+        public var pipelineRun: PipelineRunNotice?
+        /// What a Gen UI element the person acted on came to, on the
+        /// message the origin agent was told with.
+        public var genUiAction: GenUIActionResult?
 
-        public init(senderAgentId: String? = nil, senderAgentExplanation: String? = nil) {
+        public init(senderAgentId: String? = nil, senderAgentExplanation: String? = nil, userId: String? = nil, pipelineRun: PipelineRunNotice? = nil) {
             self.senderAgentId = senderAgentId
             self.senderAgentExplanation = senderAgentExplanation
+            self.userId = userId
+            self.pipelineRun = pipelineRun
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case senderAgentId, senderAgentExplanation, userId, pipelineRun, genUiAction
+        }
+
+        /// A `pipelineRun` this app can't read leaves the message as it
+        /// would be without one.
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            senderAgentId = try container.decodeIfPresent(String.self, forKey: .senderAgentId)
+            senderAgentExplanation = try container.decodeIfPresent(String.self, forKey: .senderAgentExplanation)
+            userId = try container.decodeIfPresent(String.self, forKey: .userId)
+            pipelineRun = (try? container.decodeIfPresent(PipelineRunNotice.self, forKey: .pipelineRun)) ?? nil
+            genUiAction = (try? container.decodeIfPresent(GenUIActionResult.self, forKey: .genUiAction)) ?? nil
+        }
+    }
+
+    /// The run a pipeline result notice tells of (`metadata.pipelineRun`):
+    /// enough to draw it without reading the run. `summary` is one line, the
+    /// failing node and why, on a run that failed.
+    public struct PipelineRunNotice: Equatable, Sendable, Codable {
+        public var runId: String
+        public var pipelineId: String
+        public var pipelineName: String?
+        public var version: Int?
+        public var state: String
+        public var summary: String?
+
+        public init(runId: String, pipelineId: String, pipelineName: String? = nil, version: Int? = nil, state: String, summary: String? = nil) {
+            self.runId = runId
+            self.pipelineId = pipelineId
+            self.pipelineName = pipelineName
+            self.version = version
+            self.state = state
+            self.summary = summary
         }
     }
 
@@ -530,10 +883,27 @@ extension AgentWire {
         /// `error`; nil while it runs.
         public var endedAt: Double?
         public var reason: String?
+        /// `standalone` when it was stored already finished, outside any
+        /// turn; nil on every turn.
+        public var kind: String?
         public var messages: [Message]?
 
-        public init(id: String, status: String, startedAt: Double? = nil, endedAt: Double? = nil, reason: String? = nil, messages: [Message]? = nil) {
-            self.id = id; self.status = status; self.startedAt = startedAt; self.endedAt = endedAt; self.reason = reason; self.messages = messages
+        public init(id: String, status: String, startedAt: Double? = nil, endedAt: Double? = nil, reason: String? = nil, kind: String? = nil, messages: [Message]? = nil) {
+            self.id = id; self.status = status; self.startedAt = startedAt; self.endedAt = endedAt; self.reason = reason; self.kind = kind; self.messages = messages
+        }
+
+        enum CodingKeys: String, CodingKey { case id, status, startedAt, endedAt, reason, kind, messages }
+
+        /// A placeholder without an ID is named by this run and its place in it.
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(String.self, forKey: .id)
+            status = try container.decode(String.self, forKey: .status)
+            startedAt = try container.decodeIfPresent(Double.self, forKey: .startedAt)
+            endedAt = try container.decodeIfPresent(Double.self, forKey: .endedAt)
+            reason = try container.decodeIfPresent(String.self, forKey: .reason)
+            kind = try container.decodeIfPresent(String.self, forKey: .kind)
+            messages = try container.decodeIfPresent([Message].self, forKey: .messages).map { Message.localIds($0, at: "run:\(id)") }
         }
     }
 
@@ -591,10 +961,35 @@ extension AgentWire {
             public var path: String
             public var mimeType: String
             public var size: Double
+            /// A picture's or a recording's, from a daemon that reads its
+            /// media: drawn while it loads, and its still (a recording's
+            /// poster) at `previews/<path>`.
+            public var thumbhash: String?
+            public var preview: ArtifactSummary.Preview?
+
+            public init(path: String, mimeType: String, size: Double, thumbhash: String? = nil, preview: ArtifactSummary.Preview? = nil) {
+                self.path = path
+                self.mimeType = mimeType
+                self.size = size
+                self.thumbhash = thumbhash
+                self.preview = preview
+            }
         }
 
         public struct Live: Equatable, Sendable, Codable {
             public var url: String
+        }
+
+        /// Who made a version (API.md, "Authors"). `kind` is absent from
+        /// daemons before authors had kinds, which name no agent.
+        public struct Author: Equatable, Sendable, Codable {
+            public var kind: String?
+            public var agentId: String?
+
+            public init(kind: String?, agentId: String? = nil) {
+                self.kind = kind
+                self.agentId = agentId
+            }
         }
 
         public var artifactId: String
@@ -603,6 +998,23 @@ extension AgentWire {
         public var entry: File?
         public var files: [File]
         public var live: Live?
+        public var createdBy: Author?
+
+        public init(artifactId: String, number: Int, title: String, entry: File?, files: [File], live: Live? = nil, createdBy: Author? = nil) {
+            self.artifactId = artifactId
+            self.number = number
+            self.title = title
+            self.entry = entry
+            self.files = files
+            self.live = live
+            self.createdBy = createdBy
+        }
+
+        /// The agent that made it, which a Gen UI version's `message` and
+        /// secret actions go to; nil when a person made it.
+        public var origin: String? {
+            createdBy?.kind == "agent" ? createdBy?.agentId : nil
+        }
     }
 
     /// The composer's draft on the computer (`GET/PUT /v0/agents/:id/draft`):
@@ -662,6 +1074,26 @@ extension AgentWire {
         /// The latest measurement of its conversation's context; nil until
         /// the provider has reported one.
         public var context: ContextUsage?
+        /// The agent's slash commands; absent from an older computer.
+        public var slashCommands: [SlashCommand]?
+
+        enum CodingKeys: String, CodingKey { case agent, mode, draft, pending, cursor, subagents, context, slashCommands }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            agent = try container.decode(Agent.self, forKey: .agent)
+            // Only the agent is needed to open its conversation: a part
+            // this build can't read is none, as Android's `Bootstrap.parse`
+            // has it, never a read that fails on every try.
+            mode = (try? container.decodeIfPresent(Mode.self, forKey: .mode)) ?? nil
+            draft = (try? container.decodeIfPresent(Draft.self, forKey: .draft)) ?? nil
+            pending = ((try? container.decodeIfPresent([Message].self, forKey: .pending)) ?? nil).map { Message.localIds($0, at: "pending") }
+            cursor = (try? container.decodeIfPresent(String.self, forKey: .cursor)) ?? nil
+            subagents = ((try? container.decodeIfPresent([Lossy<Agent>].self, forKey: .subagents)) ?? nil).map { $0.compactMap(\.value) }
+            context = (try? container.decodeIfPresent(ContextUsage.self, forKey: .context)) ?? nil
+            // One command that can't be read never costs the conversation.
+            slashCommands = SlashCommand.catalog(try container.decodeIfPresent(JSONValue.self, forKey: .slashCommands))
+        }
     }
 
     /// `AgentContextUsage`: the latest exact provider measurement of one

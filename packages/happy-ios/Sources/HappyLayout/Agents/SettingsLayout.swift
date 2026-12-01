@@ -91,12 +91,18 @@ public struct SettingsLayout: Equatable, Sendable {
         public static let toggle = CGSize(width: 63, height: 28)
         public static let separator: CGFloat = 1 / 3
         public static let bottom: CGFloat = 32
+        /// A field typed in (a page's text rows): kept this far clear of
+        /// the bar and the keyboard.
+        public static let fieldMargin: CGFloat = 24
         /// Searching with nothing found: the line, under the bar.
         public static let emptyTop: CGFloat = 32
         public static let emptyHeight: CGFloat = 24
         /// A card's footer: under it by this, inset from its sides by this.
         public static let footerGap: CGFloat = 8
         public static let footerInset: CGFloat = 16
+        /// A card's header (desktop's group names: Agents, Team,
+        /// Advanced): over it by this, inset as a footer is.
+        public static let headerGap: CGFloat = 8
         /// A text row (a key, a long line): its text this far from the
         /// row's top and bottom.
         public static let textPadding: CGFloat = 14
@@ -105,6 +111,12 @@ public struct SettingsLayout: Equatable, Sendable {
         public static let subtitledRow: CGFloat = 62
         public static let subtitledTitleTop: CGFloat = 10
         public static let subtitleHeight: CGFloat = 18
+        /// A row led by art (Support's boba): the art a tile's square, where
+        /// a plain row's tile sits, and the words where its title starts,
+        /// wrapping; the row grows down for them, the art staying at the top.
+        public static let art: CGFloat = tile
+        /// Between an art row's title and the line under it.
+        public static let artLineGap: CGFloat = 2
     }
 
     public enum Accessory: Equatable, Sendable {
@@ -123,11 +135,30 @@ public struct SettingsLayout: Equatable, Sendable {
         public var textHeight: CGFloat?
         /// A quieter line under the title.
         public var subtitle: Bool
-        public init(hasIcon: Bool, valueWidth: CGFloat? = nil, accessory: Accessory, textHeight: CGFloat? = nil, subtitle: Bool = false) {
+        /// That line wrapped, measured at `titleWidth`: the row grows for it.
+        /// Nil is one line.
+        public var subtitleHeight: CGFloat?
+        /// A row led by art: its title's and line's heights, measured at
+        /// `SettingsLayout.artTextWidth`. The row grows to hold them; the
+        /// art never changes size.
+        public var art: ArtText?
+        public init(hasIcon: Bool, valueWidth: CGFloat? = nil, accessory: Accessory, textHeight: CGFloat? = nil, subtitle: Bool = false, subtitleHeight: CGFloat? = nil, art: ArtText? = nil) {
             self.hasIcon = hasIcon
             self.valueWidth = valueWidth
             self.accessory = accessory
             self.textHeight = textHeight
+            self.subtitle = subtitle
+            self.subtitleHeight = subtitleHeight
+            self.art = art
+        }
+    }
+
+    /// An art row's words, as measured.
+    public struct ArtText: Equatable, Sendable {
+        public var title: CGFloat
+        public var subtitle: CGFloat
+        public init(title: CGFloat, subtitle: CGFloat) {
+            self.title = title
             self.subtitle = subtitle
         }
     }
@@ -144,6 +175,8 @@ public struct SettingsLayout: Equatable, Sendable {
         public var separator: CGRect?
         /// The quieter line under the title, for a row that has one.
         public var subtitle: CGRect? = nil
+        /// An art row's art.
+        public var art: CGRect? = nil
     }
 
     public struct Card: Equatable, Sendable {
@@ -152,6 +185,8 @@ public struct SettingsLayout: Equatable, Sendable {
         /// The line under the card that says what it is for, in the
         /// page's space.
         public var footer: CGRect?
+        /// The group's name over the card, in the page's space.
+        public var header: CGRect? = nil
     }
 
     public var strip: CGRect
@@ -170,8 +205,10 @@ public struct SettingsLayout: Equatable, Sendable {
     /// among the others, not a row of circles) the name starts where the
     /// strip would have, and nothing else moves. A `picture` (its side)
     /// is centred there instead, the name under it. `footers` are the
-    /// measured heights of the cards' footers, at `footerWidth`, by card.
-    public init(width: CGFloat, nameHeight: CGFloat, subtitleHeight: CGFloat, cards specs: [[RowSpec]], footers: [CGFloat?] = [], searching: Bool = false, showsStrip: Bool = true, picture side: CGFloat? = nil) {
+    /// measured heights of the cards' footers, at `footerWidth`, by card;
+    /// `headers` their headers', at the same width, each over its card,
+    /// the gap above it kept.
+    public init(width: CGFloat, nameHeight: CGFloat, subtitleHeight: CGFloat, cards specs: [[RowSpec]], footers: [CGFloat?] = [], headers: [CGFloat?] = [], searching: Bool = false, showsStrip: Bool = true, picture side: CGFloat? = nil) {
         typealias M = Metrics
         strip = showsStrip ? CGRect(x: 0, y: M.stripTop, width: width, height: ProfileCarousel.Metrics.height) : .zero
         picture = !showsStrip && !searching ? side.map { CGRect(x: ((width - $0) / 2).rounded(), y: M.stripTop, width: $0, height: $0) } ?? .zero : .zero
@@ -185,6 +222,11 @@ public struct SettingsLayout: Equatable, Sendable {
         var cards: [Card] = []
         var bottom = searching ? M.stripTop : subtitle.maxY
         for (index, spec) in specs.enumerated() where !spec.isEmpty {
+            var header: CGRect?
+            if headers.indices.contains(index), let height = headers[index], height > 0 {
+                header = CGRect(x: M.side + M.footerInset, y: y, width: Self.footerWidth(width), height: height)
+                y += height + M.headerGap
+            }
             var rows: [Row] = []
             var rowY: CGFloat = 0
             for (index, row) in spec.enumerated() {
@@ -196,7 +238,7 @@ public struct SettingsLayout: Equatable, Sendable {
             if footers.indices.contains(index), let height = footers[index], height > 0 {
                 footer = CGRect(x: M.side + M.footerInset, y: frame.maxY + M.footerGap, width: Self.footerWidth(width), height: height)
             }
-            cards.append(Card(frame: frame, rows: rows, footer: footer))
+            cards.append(Card(frame: frame, rows: rows, footer: footer, header: header))
             bottom = footer?.maxY ?? frame.maxY
             y = bottom + M.cardGap
         }
@@ -226,9 +268,43 @@ public struct SettingsLayout: Equatable, Sendable {
         return min(bottom, max(top, offset))
     }
 
+    /// What of a page `height` high the keyboard, its top at `keyboardTop`,
+    /// covers above the home indicator (`safeBottom`, which the page keeps
+    /// clear already): the inset that lets its last row scroll above the
+    /// keyboard. A keyboard down (nil) or floating clear of the foot covers
+    /// nothing.
+    public static func keyboardInset(keyboardTop: CGFloat?, height: CGFloat, safeBottom: CGFloat) -> CGFloat {
+        guard let keyboardTop else { return 0 }
+        return max(0, height - safeBottom - keyboardTop)
+    }
+
+    /// Where the page scrolls so `field` (in the page) shows whole between
+    /// `insets` (the bar above, the keyboard below), `Metrics.fieldMargin`
+    /// clear of each: the least move from `offset`, its top first when it
+    /// can't fit, as far as the page scrolls. Nil when it shows already.
+    public func fieldOffset(_ field: CGRect, offset: CGFloat, viewport: CGFloat, insets: LayoutInsets) -> CGFloat? {
+        let top = field.minY - Metrics.fieldMargin - insets.top
+        let bottom = field.maxY + Metrics.fieldMargin + insets.bottom - viewport
+        let wanted = offset > top ? top : offset < bottom ? min(top, bottom) : offset
+        let kept = keptOffset(wanted, viewport: viewport, insets: insets)
+        return kept == offset ? nil : kept
+    }
+
     /// The width a card's footer is measured at.
     public static func footerWidth(_ width: CGFloat) -> CGFloat {
         max(0, width - 2 * Metrics.side - 2 * Metrics.footerInset)
+    }
+
+    /// The width an art row's words are measured at: beside the art, before
+    /// the chevron.
+    public static func artTextWidth(_ width: CGFloat) -> CGFloat {
+        max(0, width - 2 * Metrics.side - Metrics.textX - Metrics.trailing - Metrics.chevron.width - Metrics.valueGap)
+    }
+
+    /// The width a plain row's title, and a wrapped line under it, has on
+    /// a page `width` wide.
+    public static func titleWidth(_ spec: RowSpec, width: CGFloat) -> CGFloat {
+        row(spec, y: 0, width: max(0, width - 2 * Metrics.side), last: true).title.width
     }
 
     /// The width a text row's text is measured at.
@@ -238,6 +314,30 @@ public struct SettingsLayout: Equatable, Sendable {
 
     static func row(_ spec: RowSpec, y: CGFloat, width: CGFloat, last: Bool) -> Row {
         typealias M = Metrics
+        if let text = spec.art {
+            // The art where a plain row's tile is and the title where its
+            // title is, both at the top; the line under the title, and the
+            // row as tall as the words need, as far below them as the title
+            // is from its top.
+            let pad = (M.row - M.titleHeight) / 2
+            let titleHeight = max(M.titleHeight, text.title)
+            let words = titleHeight + (text.subtitle > 0 ? M.artLineGap + text.subtitle : 0)
+            let height = max(M.row, words + 2 * pad)
+            let chevron = CGRect(x: width - M.trailing - M.chevron.width, y: y + ((height - M.chevron.height) / 2).rounded(), width: M.chevron.width, height: M.chevron.height)
+            let textWidth = max(0, chevron.minX - M.valueGap - M.textX)
+            let title = CGRect(x: M.textX, y: y + pad, width: textWidth, height: titleHeight)
+            return Row(
+                box: CGRect(x: 0, y: y, width: width, height: height),
+                icon: nil,
+                title: title,
+                value: nil,
+                chevron: chevron,
+                toggle: nil,
+                separator: last ? nil : CGRect(x: M.textX, y: y + height - M.separator, width: width - M.textX, height: M.separator),
+                subtitle: text.subtitle > 0 ? CGRect(x: M.textX, y: title.maxY + M.artLineGap, width: textWidth, height: text.subtitle) : nil,
+                art: CGRect(x: (M.textX - M.art) / 2, y: y + (M.row - M.art) / 2, width: M.art, height: M.art)
+            )
+        }
         if let height = spec.textHeight {
             // A block of text the card's width, plain, nothing beside it.
             let box = max(M.row, height + 2 * M.textPadding)
@@ -252,7 +352,8 @@ public struct SettingsLayout: Equatable, Sendable {
             )
         }
         let textX = spec.hasIcon ? M.textX : M.plainTextX
-        let height = spec.subtitle ? M.subtitledRow : M.row
+        let subtitleHeight = max(M.subtitleHeight, spec.subtitleHeight ?? 0)
+        let height = spec.subtitle ? M.subtitledRow + subtitleHeight - M.subtitleHeight : M.row
         var right = width - M.trailing
         var chevron: CGRect?
         var toggle: CGRect?
@@ -283,7 +384,7 @@ public struct SettingsLayout: Equatable, Sendable {
             chevron: chevron,
             toggle: toggle,
             separator: last ? nil : CGRect(x: textX, y: y + height - M.separator, width: width - textX, height: M.separator),
-            subtitle: spec.subtitle ? CGRect(x: textX, y: title.maxY, width: title.width, height: M.subtitleHeight) : nil
+            subtitle: spec.subtitle ? CGRect(x: textX, y: title.maxY, width: title.width, height: subtitleHeight) : nil
         )
     }
 }

@@ -53,6 +53,16 @@ public struct Places: Equatable, Sendable {
     var chiefOfStaffAgentId: String? {
         bots.first { $0.systemKey == Self.happyBotKey && ($0.status ?? "active") == "active" }?.agent?.id
     }
+
+    /// The system key of each person's own Joy, which Happy Cloud shows as
+    /// "Your Joy".
+    static let joyBotKey = "joy"
+
+    /// The person's own Joy's conversation, where onboarding ends for
+    /// someone who joined a server.
+    var joyAgentId: String? {
+        bots.first { $0.systemKey == Self.joyBotKey && ($0.status ?? "active") == "active" }?.agent?.id
+    }
 }
 
 /// One drawn row of the V2 sidebar, as `happyAgentSpacesItems` makes
@@ -69,7 +79,8 @@ public struct Row: Equatable, Sendable, Identifiable {
     public enum Mark: Equatable, Sendable {
         /// No mark and no lane: the label starts where the mark would.
         case none
-        /// Happy's own logo.
+        /// The Chief of Staff without a picture of its own: its own picture
+        /// as happy-agent draws it.
         case happy
         /// The seedling, its shape seeded by the space ID.
         case seedling(seed: String)
@@ -128,10 +139,25 @@ public struct Row: Equatable, Sendable, Identifiable {
     public var hasShownSessions = false
     /// A Surface row's type: `todo`, `document`, `calendar`, `system_monitor` or `chat`.
     public var surfaceType: String?
+    /// The artifact a Surface kept for one opens (desktop's `surfaceTargetOpen`).
+    public var artifactId: String?
     /// When the conversation last did something (ms since 1970, to the
     /// minute): what search's recent conversations are ordered by.
     public var activityTime: Double?
     public var lineChanges: GitLineChanges?
+    /// A muted bot's, or under one: drawn with no status or dot.
+    public var muted = false
+    /// A shared bot's (`BotKind.shared`): last of the first group, with
+    /// Activity and Artifacts, never among the bots, and never moved.
+    public var sharedBot = false
+    /// A bot whose name, picture and instructions the person may change
+    /// (its `editable`).
+    public var editable = false
+    /// A count at the row's end, as iOS's lists show one (the Feed's unread
+    /// entries); nil for none.
+    public var count: Int?
+    /// A line under the title: what a search found in the content.
+    public var detail: String?
 
     public init(id: String, nodeId: String, kind: Kind, depth: Int = 0, label: String, mark: Mark = .none, status: Status = .none, unread: Bool = false, collapsed: Bool? = nil, isHappy: Bool = false, agentId: String? = nil, workspaceId: String? = nil, spaceId: String? = nil, targetKind: String? = nil, isUntouchedSeedling: Bool = false) {
         self.id = id
@@ -240,6 +266,11 @@ public enum Rows {
     }
 
     private static func spaceRows(_ node: SpaceSidebarNode, _ space: AgentWire.Space, depth: Int, spaces: [String: AgentWire.Space], places: Places, agentIcons: [String: AgentWire.LibraryIcon], labels: Labels, held: Set<String>) -> [Row] {
+        // A Surface the phone doesn't show isn't listed; what was put under
+        // it stays, in its place.
+        if space.target.kind == "surface", !SurfaceKinds.shown(places.surface(space.target.id)?.type) {
+            return nested(node.children, depth: depth, spaces: spaces, places: places, agentIcons: agentIcons, labels: labels, held: held)
+        }
         let children = nested(node.children, depth: depth + 1, spaces: spaces, places: places, agentIcons: agentIcons, labels: labels, held: held)
         let conversation = places.conversation(space)
         var row = Row(
@@ -266,8 +297,9 @@ public enum Rows {
         row.hasShownSessions = node.children.contains { spaces[$0.id] == nil && places.agent($0.id) != nil }
         if space.target.kind == "surface" { row.surfaceType = places.surface(space.target.id)?.type }
         row.activityTime = conversation?.activityAt.map(minute)
-        // A bot can always be archived; a task only where the daemon says so.
-        row.canArchive = space.target.kind == "bot" || places.task(space.target.id)?.canArchive == true
+        // A bot can be archived, but never the Chief of Staff; a task only
+        // where the daemon says so.
+        row.canArchive = (space.target.kind == "bot" && !places.isHappy(space)) || places.task(space.target.id)?.canArchive == true
         return [row] + children
     }
 
@@ -323,13 +355,14 @@ public enum Rows {
         return rows
     }
 
-    /// `happyAgentSpaceMark`: Happy's logo; the seedling while the work takes
+    /// `happyAgentSpaceMark`: the Chief of Staff's own picture where its
+    /// computer serves none; the seedling while the work takes
     /// shape; the chosen clay icon or picture; a face; then the seedling for
     /// unnamed work. Past that a bot, task or agent wears its placeholder
     /// where desktop draws the plain glyph of what it is; a Surface keeps
     /// its glyph.
     static func mark(_ space: AgentWire.Space, places: Places) -> Row.Mark {
-        if places.isHappy(space) { return .happy }
+        if places.isHappy(space), places.bot(space.target.id)?.avatar == nil { return .happy }
         switch space.icon {
         case .seedling?: return .seedling(seed: space.id)
         case .library(let slug)? where ClayIcons.contains(slug): return .clay(slug)
@@ -343,22 +376,30 @@ public enum Rows {
         }
         if space.title == nil { return .seedling(seed: space.id) }
         switch space.target.kind {
-        case "surface": return .glyph(surfaceGlyph(places.surface(space.target.id)?.type))
+        case "surface":
+            let surface = places.surface(space.target.id)
+            return .glyph(surfaceGlyph(surface?.type, access: surface?.access, policyVault: surface?.policyVault))
         case "task", "bot", "agent": return .placeholder(seed: space.target.id)
         default: return .glyph("agents")
         }
     }
 
-    /// The glyph desktop's Create menu gives each kind of Surface.
-    public static func surfaceGlyph(_ type: String?) -> String {
-        switch type {
+    /// The glyph desktop's Create menu gives each kind of Surface; a vault
+    /// the person's role may not open, or the server's Policy vault, wears
+    /// a lock. The mark says nothing about whether its documents can be edited.
+    public static func surfaceGlyph(_ type: String?, access: String? = nil, policyVault: Bool? = nil) -> String {
+        if type == "vault", access == VaultAccess.Level.none.rawValue || policyVault == true { return lockGlyph }
+        return switch type {
         case "todo": "tasks"
         case "calendar": "calendar"
         case "system_monitor": "pulse"
         case "chat": "users"
+        case "vault": "vault"
         default: "doc"
         }
     }
+
+    public static let lockGlyph = "lock-closed-outline"
 
     /// A row's conversation is live: its agent's own events end its work the
     /// moment a turn settles. The space's `working` is the daemon's reading

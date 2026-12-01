@@ -38,56 +38,46 @@ final class ChatListLayoutTests: XCTestCase {
     }
 }
 
-final class ChatScrollAnchorTests: XCTestCase {
-    private let ids = (0..<10).map { "r\($0)" }
-    private var layout: ChatListLayout { ChatListLayout(width: 393, heights: Array(repeating: 100, count: 10)) }
+final class ChatListPositionTests: XCTestCase {
+    // A list 800 tall, 50 under the bar and 100 over the composer: 650 to see.
 
-    func testAReaderNearTheNewestMessageFollowsIt() {
-        let anchor = ChatScrollAnchor.capture(layout: layout, ids: ids, visibleMinY: 200)
-        XCTAssertEqual(anchor.kind, .newest)
-        XCTAssertEqual(anchor.visibleMinY(in: layout, ids: ids, current: 200, maxVisibleMinY: 900), 0)
+    func testTheDistanceFromTheNewestIsReadFromARowOnScreen() {
+        // The row's foot is 300 from the newest end and 500 down the list;
+        // the visible foot is at 700, 200 below it.
+        XCTAssertEqual(ChatListPosition.distanceFromNewest(rowStart: 300, rowMaxY: 500, viewportHeight: 800, bottomInset: 100), 100)
+        // The newest row resting on the composer.
+        XCTAssertEqual(ChatListPosition.distanceFromNewest(rowStart: 6, rowMaxY: 694, viewportHeight: 800, bottomInset: 100), 0)
+        // Pulled up past the newest end, as a bounce does.
+        XCTAssertEqual(ChatListPosition.distanceFromNewest(rowStart: 6, rowMaxY: 674, viewportHeight: 800, bottomInset: 100), -20)
     }
 
-    func testAReaderDraggingNearTheNewestMessageKeepsTheirRow() {
-        let anchor = ChatScrollAnchor.capture(layout: layout, ids: ids, visibleMinY: 150, follow: false)
-        XCTAssertEqual(anchor.kind, .row(id: "r1", distance: -50))
-        let grown = layout.replacingHeight(at: 0, with: 130)
-        XCTAssertEqual(anchor.visibleMinY(in: grown, ids: ids, current: 150, maxVisibleMinY: 1000), 180)
+    func testARowTopPutsTheVisibleFootAtADistance() {
+        XCTAssertEqual(ChatListPosition.rowTop(rowStart: 300, rowHeight: 100, distance: 100, visibleHeight: 650), 350)
+        XCTAssertEqual(ChatListPosition.rowTop(rowStart: 6, rowHeight: 50, distance: 0, visibleHeight: 650), 594)
+        // And back: that top, under the 50 inset, reads as the same distance.
+        let top = ChatListPosition.rowTop(rowStart: 300, rowHeight: 100, distance: 125, visibleHeight: 650)
+        XCTAssertEqual(top, 375)
+        XCTAssertEqual(ChatListPosition.distanceFromNewest(rowStart: 300, rowMaxY: 50 + top + 100, viewportHeight: 800, bottomInset: 100), 125)
+    }
+}
+
+final class ChatFollowTests: XCTestCase {
+    func testTheListFollowsTwoBodyLines() {
+        XCTAssertEqual(ChatFollow.budget(body: ChatTextStyles.markdownText, scale: .standard), 50)
+        XCTAssertEqual(ChatFollow.budget(body: ChatTextStyles.text, scale: .standard), 48)
     }
 
-    func testAReaderInHistoryKeepsTheirRowWhenNewerRowsArrive() {
-        let anchor = ChatScrollAnchor.capture(layout: layout, ids: ids, visibleMinY: 450)
-        XCTAssertEqual(anchor.kind, .row(id: "r4", distance: -50))
-        let newIds = ["n1", "n0"] + ids
-        let grown = ChatListLayout(width: 393, heights: Array(repeating: 100, count: 12))
-        XCTAssertEqual(anchor.visibleMinY(in: grown, ids: newIds, current: 450, maxVisibleMinY: 1100), 650)
+    func testTheBudgetGrowsWithTheTextSize() {
+        let large = TextScale(.extraLarge)
+        XCTAssertEqual(ChatFollow.budget(body: ChatTextStyles.text, scale: large), 2 * 24 * large.multiplier)
+        let largest = TextScale(.accessibilityExtraExtraExtraLarge)
+        XCTAssertEqual(ChatFollow.budget(body: ChatTextStyles.markdownText, scale: largest), 2 * 25 * largest.multiplier)
+        let smallest = TextScale(.extraSmall)
+        XCTAssertEqual(ChatFollow.budget(body: ChatTextStyles.text, scale: smallest), 2 * 24 * smallest.multiplier)
     }
 
-    func testStreamingGrowthBelowTheReaderIsAbsorbed() {
-        let anchor = ChatScrollAnchor.capture(layout: layout, ids: ids, visibleMinY: 450)
-        let grown = layout.replacingHeight(at: 0, with: 160)
-        XCTAssertEqual(anchor.visibleMinY(in: grown, ids: ids, current: 450, maxVisibleMinY: 1000), 510)
-    }
-
-    func testAnOpenedRowGrowsTowardsTheNewestUnderTheReader() {
-        // Row 4 spans 400..<500; its top on screen is 500, 50 above the
-        // visible min y of 450 … and stays there when it grows by 120.
-        let anchor = ChatScrollAnchor.pinning("r4", layout: layout, ids: ids, visibleMinY: 450)
-        XCTAssertEqual(anchor?.kind, .rowEnd(id: "r4", distance: 50))
-        let opened = layout.replacingHeight(at: 4, with: 220)
-        XCTAssertEqual(anchor?.visibleMinY(in: opened, ids: ids, current: 450, maxVisibleMinY: 1200), 570)
-        // A reader at the newest edge stays there; the row grows upwards.
-        let newest = ChatScrollAnchor.pinning("r0", layout: layout, ids: ids, visibleMinY: 0)
-        XCTAssertEqual(newest?.kind, .newest)
-        XCTAssertEqual(newest?.visibleMinY(in: layout.replacingHeight(at: 0, with: 220), ids: ids, current: 0, maxVisibleMinY: 1200), 0)
-        XCTAssertNil(ChatScrollAnchor.pinning("gone", layout: layout, ids: ids, visibleMinY: 0))
-    }
-
-    func testAMissingAnchorRowKeepsTheOffsetAndNothingOverscrolls() {
-        let anchor = ChatScrollAnchor(kind: .row(id: "gone", distance: 0))
-        XCTAssertEqual(anchor.visibleMinY(in: layout, ids: ids, current: 450, maxVisibleMinY: 300), 300)
-        let deep = ChatScrollAnchor(kind: .row(id: "r9", distance: -50))
-        XCTAssertEqual(deep.visibleMinY(in: layout, ids: ids, current: 0, maxVisibleMinY: 600), 600)
+    func testAStyleWithoutALineHeightCountsItsSize() {
+        XCTAssertEqual(ChatFollow.budget(body: ChatTextStyle(.plex(.regular), size: 10), scale: .standard), 20)
     }
 }
 
@@ -396,6 +386,19 @@ final class ToolRowLayoutTests: XCTestCase {
         XCTAssertEqual(layout.size.height, 173)
     }
 
+    func testAWritesBadgeEndsItsTitleBarBeforeTheTimer() {
+        let layout = ToolCardLayout(.init(
+            width: 393,
+            header: .init(title: text("Sources/a.swift", lineHeight: 17), elapsed: text("1.2s", lineHeight: 16), badge: text("NEW  +22", lineHeight: 14)),
+            body: block(height: 50),
+            footer: nil
+        ))
+        assertFrame(layout.elapsed, rect(333, 16, 32, 16))
+        assertFrame(layout.badge, rect(253, 17, 64, 14))
+        assertFrame(layout.title, rect(44, 15.5, 201, 17))
+        assertFrame(layout.header, rect(0, 0, 377, 48))
+    }
+
     func testAnAttachmentHasNoCard() {
         let layout = ToolCardLayout(.init(width: 393, header: nil, body: block(height: 50), footer: nil, inline: true))
         XCTAssertNil(layout.header)
@@ -562,6 +565,49 @@ final class ChatScreenLayoutTests: XCTestCase {
         assertFrame(layout.placeholder, rect(0, 74, 664, 544))
         XCTAssertNil(layout.backButton)
         XCTAssertNil(layout.statusBarShadow)
+    }
+
+    func testDockedTheKeyboardCanMoveTheInsetInstead() {
+        // A docked main panel with a 32-point top safe area and a
+        // 21-point home indicator inset.
+        func screen(keyboardTop: CGFloat?, movesInset: Bool = true) -> LegacyChatScreenLayout {
+            LegacyChatScreenLayout(.init(
+                size: CGSize(width: 926, height: 428), safeArea: LayoutInsets(top: 32, left: 47, bottom: 21, right: 47), keyboardTop: keyboardTop,
+                composerHeight: 70, composerCardOffset: 20, docked: true, accessoryPaddingH: 12, keyboardMovesInset: movesInset
+            ))
+        }
+        let resting = screen(keyboardTop: nil)
+        assertFrame(resting.dock, rect(0, 337, 926, 70))
+        assertFrame(resting.list, rect(0, 32, 926, 305))
+        XCTAssertEqual(resting.newestEdgeInset, 8)
+        XCTAssertEqual(resting.oldestEdgeInset, 64)
+        assertFrame(resting.scrollButton, rect(447, 301, 32, 32))
+        // The backdrop under the dock, down to the screen's bottom.
+        assertFrame(resting.scrim, rect(0, 337, 926, 91))
+        // An empty chat's words keep inside the safe area's sides.
+        assertFrame(resting.placeholder, rect(47, 32, 832, 305))
+
+        // A 200 keyboard: the list keeps its frame and the newest end
+        // follows the dock through the inset.
+        let typing = screen(keyboardTop: 228)
+        assertFrame(typing.dock, rect(0, 158, 926, 70))
+        assertFrame(typing.list, rect(0, 32, 926, 305))
+        XCTAssertEqual(typing.newestEdgeInset, 187)
+        assertFrame(typing.scrollButton, rect(447, 122, 32, 32))
+        assertFrame(typing.scrim, rect(0, 158, 926, 270))
+        assertFrame(typing.placeholder, rect(47, 32, 832, 126))
+
+        // Dragged below the resting edge: the dock stays on the safe area.
+        let dragged = screen(keyboardTop: 420)
+        assertFrame(dragged.dock, rect(0, 337, 926, 70))
+        XCTAssertEqual(dragged.newestEdgeInset, 8)
+
+        // Without it the list's frame stops at the dock, with no backdrop.
+        let guide = screen(keyboardTop: 228, movesInset: false)
+        assertFrame(guide.list, rect(0, 32, 926, 126))
+        XCTAssertEqual(guide.newestEdgeInset, 8)
+        assertFrame(guide.scrollButton, rect(447, 122, 32, 32))
+        XCTAssertEqual(guide.scrim.height, 0)
     }
 
     func testAPhoneOnItsSideHasNoHeader() {

@@ -12,6 +12,12 @@ final class TurnLayoutsTests: XCTestCase {
 
     // MARK: Tool rows
 
+    func testAStandaloneSummaryUsesTheVerbLaneWithoutAnEmptyGap() {
+        let row = ToolRowLayout(width: 390, verbWidth: 0, textWidth: 200)
+        XCTAssertEqual(row.text, CGRect(x: 36, y: 6, width: 338, height: 20))
+        XCTAssertEqual(row.glyph, CGRect(x: 16, y: 9, width: 14, height: 14))
+    }
+
     func testAToolRowIsOneLineWithItsSubjectInTheRest() {
         let row = ToolRowLayout(width: 390, verbWidth: 40.3, textWidth: 200)
         XCTAssertEqual(row.size, CGSize(width: 390, height: 32))
@@ -34,6 +40,24 @@ final class TurnLayoutsTests: XCTestCase {
         XCTAssertEqual(long.deleted, CGRect(x: 360, y: 6, width: 14, height: 20))
     }
 
+    /// Group tool calls: a run summed up is a call's 32 line, its kinds
+    /// then its duration right after them.
+    func testASectionSumsUpOnTheLineACallTakes() {
+        let row = ToolSectionLayout(width: 390, kindsWidth: 120.4, durationWidth: 50.2)
+        XCTAssertEqual(row.size, CGSize(width: 390, height: 32))
+        XCTAssertEqual(row.glyph, CGRect(x: 16, y: 9, width: 14, height: 14))
+        XCTAssertEqual(row.kinds, CGRect(x: 36, y: 6, width: 121, height: 20))
+        XCTAssertEqual(row.duration, CGRect(x: 157, y: 6, width: 51, height: 20))
+        // Too narrow for both, the kinds give way and the time stays whole.
+        let narrow = ToolSectionLayout(width: 390, kindsWidth: 400, durationWidth: 50.2)
+        XCTAssertEqual(narrow.kinds, CGRect(x: 36, y: 6, width: 287, height: 20))
+        XCTAssertEqual(narrow.duration, CGRect(x: 323, y: 6, width: 51, height: 20))
+        // Under a second there is no time to say.
+        let quick = ToolSectionLayout(width: 390, kindsWidth: 400, durationWidth: nil)
+        XCTAssertEqual(quick.kinds, CGRect(x: 36, y: 6, width: 338, height: 20))
+        XCTAssertNil(quick.duration)
+    }
+
     func testAToolRowSitsInTheReadingColumn() {
         let row = ToolRowLayout(width: 1000, maxContentWidth: 700, verbWidth: 40, textWidth: 50)
         XCTAssertEqual(row.glyph.minX, 166)
@@ -48,8 +72,12 @@ final class TurnLayoutsTests: XCTestCase {
         let result = ToolResultLayout(width: 390, line: line, parts: [.media([screenshot, screenshot], columns: 2)])
         XCTAssertEqual(result.line, line)
         guard result.body.parts.count == 1, case .media(let frames) = result.body.parts[0] else { return XCTFail("one grid") }
-        XCTAssertEqual(frames, [rect(16, 34, 175, 78.5), rect(199, 34, 175, 78.5)])
-        XCTAssertEqual(result.size, CGSize(width: 390, height: 34 + 78.5 + 6))
+        let imageHeight: CGFloat = 175 * 550 / 1228
+        XCTAssertEqual(frames.count, 2)
+        for (frame, x) in zip(frames, [CGFloat(16), 199]) {
+            assertFrame(frame, rect(x, 34, 175, imageHeight))
+        }
+        assertSize(result.size, CGSize(width: 390, height: 34 + imageHeight + 6))
     }
 
     // MARK: How a turn ended
@@ -106,21 +134,12 @@ final class TurnLayoutsTests: XCTestCase {
         XCTAssertEqual(layout.size, CGSize(width: 390, height: 181))
     }
 
-    func testAnAnswerThatDidNotGoSaysSoOverTheButton() {
+    /// Why an answer didn't go sits left of Submit: the block keeps its height.
+    func testAnAnswerThatDidNotGoSaysSoBesideTheButton() {
         let layout = QuestionLayout(width: 390, prompts: [prompt([.init(label: height(19), description: height(16)), .init(label: height(19))])],
                                     buttonLabel: 40, note: height(16))
-        XCTAssertEqual(layout.note, CGRect(x: 16, y: 141, width: 358, height: 16))
-        XCTAssertEqual(layout.button, CGRect(x: 318, y: 161, width: 60, height: 28))
-        XCTAssertEqual(layout.size.height, 201)
-    }
-
-    func testAnAnsweredQuestionShowsWhatWasAnswered() {
-        let layout = QuestionLayout(width: 390, prompts: [prompt([.init(label: height(20))]), prompt([.init(label: height(20), description: height(16))])], buttonLabel: nil)
-        XCTAssertNil(layout.button)
-        XCTAssertEqual(layout.prompts[0].choices[0], .init(frame: CGRect(x: 4, y: 60, width: 382, height: 30), box: nil, label: CGRect(x: 16, y: 65, width: 358, height: 20), description: nil))
-        // The next prompt 8 under the last answer.
-        XCTAssertEqual(layout.prompts[1].header.minY, 90 + 8 + 6)
-        XCTAssertEqual(layout.prompts[1].choices[0].frame, CGRect(x: 4, y: 150, width: 382, height: 46))
-        XCTAssertEqual(layout.size.height, 204)
+        XCTAssertEqual(layout.note, CGRect(x: 16, y: 147, width: 294, height: 16))
+        XCTAssertEqual(layout.button, CGRect(x: 318, y: 141, width: 60, height: 28))
+        XCTAssertEqual(layout.size.height, 181)
     }
 }

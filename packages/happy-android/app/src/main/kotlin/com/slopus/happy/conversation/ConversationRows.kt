@@ -1,13 +1,15 @@
 package com.slopus.happy.conversation
 
 import androidx.compose.runtime.Immutable
+import com.slopus.happy.genui.GenUiActionResult
 import com.slopus.happy.chat.markdown.MarkdownBlock
 import com.slopus.happy.chat.markdown.parseMarkdown
 import com.slopus.happy.chat.obj
 import com.slopus.happy.chat.str
+import com.slopus.happy.pipelines.PipelineRunNotice
+import com.slopus.happy.references.HappyReferences
+import com.slopus.happy.references.References
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
 /** Where a message this phone sent stands. */
 @Immutable
@@ -20,17 +22,47 @@ sealed interface Delivery {
     data class Failed(val reason: Problem) : Delivery
 }
 
-/** One item of a tool's `media` presentation, addressed for `…/tool-calls/:id/media/:index`. */
+/**
+ * One item of a tool's `media` presentation, addressed for
+ * `…/tool-calls/:id/media/:index`; or, with [attachment], the file block
+ * [index] of the person's message [toolCallId], read from
+ * `…/attachments/:attachment`.
+ */
 @Immutable
-data class MediaRef(val toolCallId: String, val index: Int, val item: MediaItem) {
+data class MediaRef(val toolCallId: String, val index: Int, val item: MediaItem, val attachment: String? = null) {
     val key: String get() = "$toolCallId/$index"
+}
+
+/**
+ * A tool call as its line reads it (iOS `ChatItem.Tool`): its name, where it
+ * stands (`running`, `completed` or `failed`), its short label and what it presented.
+ */
+@Immutable
+data class ToolUse(
+    val name: String,
+    val status: String,
+    val presentation: Presentation? = null,
+    /** The skill a `read_skill` call reads, from its arguments: its line names it. */
+    val skill: String? = null,
+    /** The call's id, which opens it ([ToolCallRoute][com.slopus.happy.ui.conversation.ToolCallRoute]); null where the daemon sent none. */
+    val id: String? = null,
+    /** What its arguments say for its line where no presentation does (a plan's progress, a page's address). */
+    val hint: ToolHint? = null,
+    /** Short builtin label, projected before raw arguments leave the row state; never MCP input. */
+    val summary: String? = null,
+) {
+    val running: Boolean get() = status == "running"
+    val failed: Boolean get() = status == "failed"
+
+    /** A file edit, presented media or an artifact is a result to open: it stays when its turn folds. */
+    val isResult: Boolean get() = presentation is Presentation.FileDiff || presentation is Presentation.Media || presentation is Presentation.Artifact || presentation is Presentation.GenUi
 }
 
 /**
  * One row of a conversation as the phone draws it. A message becomes one
  * row per block it shows, keyed by message and block, so a streaming block
- * recomposes alone. Tool data is never shown: a tool call is its name,
- * status and the one line its presentation gives.
+ * recomposes alone. Tool data is never shown: a tool call is the one line
+ * its bounded label, name, status and presentation give.
  */
 @Immutable
 sealed interface ConversationRow {
@@ -43,6 +75,14 @@ sealed interface ConversationRow {
         val blocks: List<MarkdownBlock>,
         val pictures: List<Block.Image>,
         val delivery: Delivery,
+        /** The time the bubble shows: the send's own, kept when its echo comes. */
+        val createdAt: Long = 0,
+        /** Shown whole: a long one is cut at its first lines until tapped open ([com.slopus.happy.ui.conversation.UserFold]). */
+        val opened: Boolean = false,
+        /** On a team's computer, the member who wrote it, by user ID; null for one still on its way and outside a team. */
+        val author: String? = null,
+        /** The files it carries as attachments, read as a tool's media is: pictures and recordings under the words, other files as cards. */
+        val files: List<MediaRef> = emptyList(),
     ) : ConversationRow
 
     /**
@@ -51,7 +91,14 @@ sealed interface ConversationRow {
      * a delta changes [live] only, so the list and everything around it stay
      * as they are and only this row redraws. Read [current] for the words now.
      */
-    data class Text(override val key: String, val text: String, val blocks: List<MarkdownBlock>, val live: LiveText? = null) : ConversationRow {
+    data class Text(
+        override val key: String,
+        val text: String,
+        val blocks: List<MarkdownBlock>,
+        val live: LiveText? = null,
+        /** Its own copy button; a finished turn's answer has its turn's instead ([TurnEnd.copyText]). */
+        val copies: Boolean = true,
+    ) : ConversationRow {
         val current: String get() = live?.content?.value?.text ?: text
     }
 
@@ -60,20 +107,41 @@ sealed interface ConversationRow {
         val current: String get() = live?.content?.value?.text ?: text
     }
 
+    /** A tool call's one line (desktop's `AgentToolActivity`): its verb and subject. */
+    data class Tool(override val key: String, val callId: String?, val tool: ToolUse) : ConversationRow {
+        val name: String get() = tool.name
+        val status: String get() = tool.status
+    }
+
     /**
-     * A tool call as the chat's tool row shows it: [input] is what its
-     * presentation says (the command, the file, the query) in the input
-     * shape the legacy tool titles read, or the raw arguments where none.
+     * A run of tool calls between two pieces of the agent's words, as one
+     * line (desktop's `AgentToolSection`, under Group tool calls,
+     * [ToolSections]): while [live] its latest call, once over what it was
+     * made of and how long it took ([durationMs]; a run of one call stays
+     * that call's line). Keyed by the run's first call, so it is one row
+     * from its first call on.
      */
-    data class Tool(override val key: String, val callId: String?, val name: String, val status: String, val detail: String?, val input: JsonObject?, val createdAt: Long) : ConversationRow
+    data class Section(override val key: String, val calls: List<ToolUse>, val live: Boolean, val durationMs: Long?) : ConversationRow {
+        /** The call the line shows while it is one call's line. */
+        val latest: ToolUse get() = calls.last()
+    }
 
     /** A picture inline in a message. */
     data class Picture(override val key: String, val image: Block.Image) : ConversationRow
 
-    /** Pictures, videos and files a tool presented, read on demand; [columns] as the tool asked (0: justified rows). */
-    data class Media(override val key: String, val items: List<MediaRef>, val columns: Int = 0) : ConversationRow
+    /**
+     * Pictures, videos and files a tool presented, read on demand; [columns]
+     * as the tool asked (0: justified rows), under the [tool]'s line.
+     */
+    data class Media(override val key: String, val items: List<MediaRef>, val columns: Int = 0, val tool: ToolUse? = null) : ConversationRow
 
-    /** An artifact a tool made or changed; `shows: "latest"` follows it, else it opens [version]. */
+    /** Direct message content, measured by the native renderer without a catalog lookup. */
+    data class GenUi(override val key: String, val document: com.slopus.happy.genui.RenderDocument, val tool: ToolUse) : ConversationRow
+
+    /**
+     * An artifact a tool made or changed, under the [tool]'s line; `shows: "latest"` follows it, else it opens [version].
+     * [page]: an HTML artifact that follows its latest version and asks to be shown inline, drawn under its card.
+     */
     data class Artifact(
         override val key: String,
         val artifactId: String,
@@ -81,21 +149,132 @@ sealed interface ConversationRow {
         val type: String?,
         val version: Int? = null,
         val shows: String? = null,
+        val tool: ToolUse? = null,
+        val page: References.Page? = null,
     ) : ConversationRow {
         val ref: com.slopus.happy.artifacts.ArtifactRef get() = com.slopus.happy.artifacts.ArtifactRef.presented(artifactId, version, type, title, shows)
     }
 
+    /**
+     * A message the agent sent itself (its `senderAgentId` its own): a goal's
+     * continuation, a message it scheduled for itself, a pipeline run's result.
+     * Nobody wrote it, so it is never the person's bubble (desktop's self
+     * agent message): [label] is why it was written, [text] what it says, and
+     * [pipeline] the run it tells of, where the cluster said.
+     */
+    data class SelfNote(
+        override val key: String,
+        val messageId: String,
+        val label: String?,
+        val text: String,
+        val pipeline: PipelineRunNotice?,
+        /** A Gen UI action's result this person's message tells the agent of: drawn as one outcome line in place of its words. */
+        val action: GenUiActionResult? = null,
+    ) : ConversationRow
+
     /** Another agent writing to this one: a collaborator or subtask reporting. */
     data class Collaborator(override val key: String, val senderAgentId: String, val text: String, val blocks: List<MarkdownBlock>) : ConversationRow
 
-    /** A turn that failed, with Retry while it can help and nobody acted on it yet. */
-    data class Failure(override val key: String, val messageId: String, val reason: FailureReason, val retryable: Boolean, val resolved: Boolean) : ConversationRow
+    /**
+     * A turn that failed, with Retry while it can help and nobody acted on it yet.
+     * [kind] is the typed failure's (null from an older daemon), [providerType]
+     * its account's family, [pool] whether a routing pool ran out, [createdAt]
+     * when the message was written: what analytics may know of it.
+     */
+    data class Failure(
+        override val key: String,
+        val messageId: String,
+        val reason: FailureReason,
+        val retryable: Boolean,
+        val resolved: Boolean,
+        val kind: String? = null,
+        val providerType: String? = null,
+        val pool: Boolean = false,
+        val createdAt: Long = 0,
+    ) : ConversationRow
+
+    /**
+     * A question the agent asked (iOS 7f6355041 `ChatItem.Ask`): waiting, it
+     * is pinned to the transcript's end; answered, it stays in its turn where
+     * it was asked, the form as it was filled in.
+     */
+    data class Ask(
+        override val key: String,
+        val question: Question,
+        val phase: AskPhase,
+    ) : ConversationRow
+
+    /**
+     * A message that couldn't be shown: the computer sent something the
+     * protocol doesn't allow, or its rows couldn't be built. [problem] is
+     * the short reason, for a bug report; nothing else of it is kept.
+     */
+    data class Undisplayable(override val key: String, val messageId: String, val problem: String) : ConversationRow
 
     /** One line of housekeeping worth showing (a compaction). */
     data class Notice(override val key: String, val kind: NoticeKind) : ConversationRow
+
+    /**
+     * How a finished turn ended (desktop's `TurnSummary`): "Completed in
+     * 12s", led by a copy of its final answer ([copyText]) when complete.
+     * [afterStep]: it follows a step of the turn, kept 4 more from it.
+     */
+    data class TurnEnd(
+        override val key: String,
+        val turn: String,
+        /** `completed`, `steering`, `abort`, `error` or `compaction`. */
+        val reason: String,
+        val durationMs: Long?,
+        /** Its tool calls, every kind. */
+        val tools: Int,
+        val copyText: String?,
+        val afterStep: Boolean = false,
+        /** When the run ended (ms); null where it isn't known. */
+        val endedAt: Long? = null,
+    ) : ConversationRow {
+        /** A steered, stopped or failed turn says so and offers no copy. */
+        val complete: Boolean get() = reason == "completed" || reason == "compaction"
+    }
+
+    /** A finished turn's "View traces" / "Hide traces" control ([TurnFold]), keyed [traceKey]. */
+    data class Trace(override val key: String, val turn: String, val open: Boolean, val tools: Int) : ConversationRow
+
+    companion object {
+        /** A turn's fold control, open or folded alike. */
+        fun traceKey(turn: String) = "$turn:trace"
+    }
 }
 
 enum class NoticeKind { Compacting, Compacted, CompactionFailed }
+
+/** Each message that couldn't be shown, logged once a process: the agent, the message and why, never what it held. */
+object UndisplayableLog {
+    private val told = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /** Where the lines go; tests read them here. */
+    var write: (String) -> Unit = { line ->
+        try {
+            android.util.Log.w("Conversation", line)
+        } catch (_: RuntimeException) {
+            // A JVM test's android.jar has no log.
+        }
+    }
+
+    fun once(agentId: String, row: ConversationRow.Undisplayable) {
+        if (told.add("$agentId/${row.messageId}/${row.problem}")) write("Message ${UndisplayableReport.shown(row.messageId)} of agent ${UndisplayableReport.shown(agentId)} failed to display: ${row.problem}")
+    }
+}
+
+/** Where a question's answer stands. */
+@Immutable
+sealed interface AskPhase {
+    data object Pending : AskPhase
+    /** The answer is on its way. */
+    data object Submitting : AskPhase
+    /** Refused or lost: why, and the answer may go again. */
+    data class Failed(val reason: Problem) : AskPhase
+    data object Answered : AskPhase
+}
 
 /** What the working line says (desktop's `AgentWorkingStatus`), first match wins. */
 enum class Activity { AwaitingAnswer, WaitingForModel, Thinking, PreparingTools, RunningTools, Working, Delegating }
@@ -110,7 +289,27 @@ class ConversationRowBuilder(
     private val typesetter: RowTypesetter? = null,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
-    private class Built(val message: Message, val streaming: Boolean, val rows: List<ConversationRow>)
+    /**
+     * What Happy references read as now ([com.slopus.happy.references]):
+     * a message that names one is built again when it changes; null leaves
+     * the tags as written.
+     */
+    var references: References? = null
+
+    /** Which settings pages the conversation's connection has: a link to any other is its words. Null leaves every link. */
+    var hasPage: ((String) -> Boolean)? = null
+
+    /** Whether an installation is the conversation's connection's: its share links read as its Happy links. Null leaves them web addresses. */
+    var here: ((String) -> Boolean)? = null
+
+    /** Told the words of each message built that may name references, so their titles and names are read. */
+    var named: ((String) -> Unit)? = null
+
+    /** Told the HTML artifacts calls show at their latest version whose artifact isn't read yet, so whether each is shown inline is read. */
+    var pages: ((List<String>) -> Unit)? = null
+
+    /** [names]: the message's words may hold a reference, or it shows an HTML artifact, so its rows follow [references]. */
+    private class Built(val message: Message, val streaming: Boolean, val rows: List<ConversationRow>, val references: References?, val names: Boolean)
 
     private val cache = HashMap<String, Built>()
 
@@ -118,8 +317,20 @@ class ConversationRowBuilder(
     private val lives = HashMap<String, LiveText>()
 
     fun rows(message: Message, agentId: String, parentAgentId: String?, streaming: Boolean): List<ConversationRow> {
-        cache[message.id]?.let { if (!streaming && !it.streaming && it.message == message) return it.rows }
-        val rows = build(message, agentId, parentAgentId, streaming, if (streaming) ::live else null)
+        val references = references
+        cache[message.id]?.let { if (!streaming && !it.streaming && it.message == message && (!it.names || it.references === references)) return it.rows }
+        val here = here
+        // Rows that can't be built are the message's placeholder, never a broken chat.
+        val rows = try {
+            build(message, agentId, parentAgentId, streaming, if (streaming) ::live else null, references, hasPage, here)
+        } catch (e: Exception) {
+            listOf(undisplayable(message.id, "rows: ${e.javaClass.simpleName}"))
+        }
+        rows.firstOrNull { it is ConversationRow.Undisplayable }?.let { UndisplayableLog.once(agentId, it as ConversationRow.Undisplayable) }
+        val shown = message.content.mapNotNull { block -> (block as? Block.ToolCall)?.presentation?.let(::inlineCandidate) }
+        val names = shown.isNotEmpty() || message.content.any { it is Block.Text && References.mayHold(it.text) }
+        if (names) named?.let { tell -> message.content.forEach { if (it is Block.Text) tell(HappyReferences.linkTags(it.text, here)) } }
+        if (references != null) shown.filter { references.artifacts[it] == null }.takeIf { it.isNotEmpty() }?.let { pages?.invoke(it) }
         // The pictures are read here, on the lane, so the rows find them read on the main thread.
         for (row in rows) when (row) {
             is ConversationRow.User -> row.pictures.forEach(InlinePicture::of)
@@ -127,14 +338,14 @@ class ConversationRowBuilder(
             else -> Unit
         }
         if (!streaming) lives.keys.removeAll { it.startsWith(message.id + ":") }
-        cache[message.id] = Built(message, streaming, rows)
+        cache[message.id] = Built(message, streaming, rows, references, names)
         return rows
     }
 
     private fun live(key: String, text: String, markdown: Boolean): LiveText {
         val live = lives.getOrPut(key) {
             val prepare = typesetter?.let { t -> { content: LiveText.Content, md: Boolean -> t.live(key, content, md) } }
-            LiveText(text, if (markdown) parseMarkdown(text) else emptyList(), now, prepare).also { created ->
+            LiveText(text, if (markdown) parseMarkdown(text, hasPage) else emptyList(), now, prepare, hasPage).also { created ->
                 // Its first words, too, are laid out before a row reads them.
                 prepare?.invoke(created.content.value, markdown)
             }
@@ -160,8 +371,9 @@ class ConversationRowBuilder(
             else -> return false
         }
         if (text.isEmpty()) return false
-        live.update(text, message.content[index] is Block.Text)
-        cache[message.id] = Built(message, true, built.rows)
+        val markdown = message.content[index] is Block.Text
+        live.update(if (markdown) resolved(text, references, streaming = true, here) else text, markdown)
+        cache[message.id] = Built(message, true, built.rows, built.references, built.names)
         return true
     }
 
@@ -178,8 +390,15 @@ class ConversationRowBuilder(
             parentAgentId: String?,
             streaming: Boolean,
             live: ((key: String, text: String, markdown: Boolean) -> LiveText)? = null,
+            /** Tags read as their names: links in what agents say, words in what the person said; null leaves them as written. */
+            references: References? = null,
+            /** [ConversationRowBuilder.hasPage]. */
+            hasPage: ((String) -> Boolean)? = null,
+            /** [ConversationRowBuilder.here]. */
+            here: ((String) -> Boolean)? = null,
         ): List<ConversationRow> {
             val id = message.id
+            message.undisplayable?.let { return listOf(undisplayable(id, it)) }
             if (message.role == "service") {
                 failureOf(message)?.let { return listOf(it) }
                 val compaction = message.content.filterIsInstance<Block.Compaction>().firstOrNull() ?: return emptyList()
@@ -192,19 +411,34 @@ class ConversationRowBuilder(
             }
             if (message.role != "user" && message.role != "agent") return emptyList()
             val sender = message.senderAgentId
+            // A Gen UI action's result reads as one line, the same as the copy this phone showed before it came; an unknown outcome, as its words.
+            if (message.role == "user") GenUiActionResult.parse(message.genUiAction)?.takeIf { it.mark != null }?.let { action ->
+                return listOf(ConversationRow.SelfNote("$id:action", id, null, message.text.trim(), null, action))
+            }
+            if (message.role == "user" && sender != null && sender == agentId) {
+                val pipeline = PipelineRunNotice.parse(message.pipelineRun)
+                // A run's result is unseen until a turn takes it, and may be withdrawn before: never drawn waiting.
+                if (pipeline != null && message.status == "pending") return emptyList()
+                val label = message.senderAgentExplanation?.trim()?.takeIf { it.isNotEmpty() }
+                return listOf(ConversationRow.SelfNote("$id:self", id, label, plain(message.text.trim(), references), pipeline))
+            }
             if (sender != null && sender != agentId && sender != parentAgentId) {
                 val text = inboundText(message.text, sender).trim()
-                return listOf(ConversationRow.Collaborator("$id:from", sender, text, parseMarkdown(text)))
+                return listOf(ConversationRow.Collaborator("$id:from", sender, plain(text, references), parseMarkdown(resolved(text, references, false, here), hasPage)))
             }
             // The agent that manages this one gives it its work: it reads as the person's lane.
             val fromManager = message.role == "agent" && sender != null && sender != agentId
             if (message.role == "user" || fromManager) {
-                val text = message.content.filterIsInstance<Block.Text>().joinToString("\n") { it.text }
+                val written = message.content.filterIsInstance<Block.Text>().joinToString("\n") { it.text }
                     .let { if (fromManager && sender != null) inboundText(it, sender) else it }.trim()
+                val text = plain(written, references)
                 val pictures = message.content.filterIsInstance<Block.Image>()
-                if (text.isEmpty() && pictures.isEmpty()) return emptyList()
+                val files = message.content.mapIndexedNotNull { index, block -> (block as? Block.File)?.ref(id, index) }
+                if (text.isEmpty() && pictures.isEmpty() && files.isEmpty()) return emptyList()
                 val delivery = if (message.status == "pending") Delivery.Pending else Delivery.Sent
-                return listOf(ConversationRow.User("$id:user", id, text, parseMarkdown(text), pictures, delivery))
+                // What it names reads as an agent's does (desktop's `messagePlainTextSegments`): a link under its live name.
+                val blocks = parseMarkdown(resolved(written, references, false, here), hasPage)
+                return listOf(ConversationRow.User("$id:user", id, text, blocks, pictures, delivery, message.createdAt, author = message.userId, files = files))
             }
             val rows = ArrayList<ConversationRow>()
             message.content.forEachIndexed { index, block ->
@@ -213,38 +447,76 @@ class ConversationRowBuilder(
                 val growing = live?.takeIf { streaming && index == message.content.lastIndex }
                 when (block) {
                     is Block.Text -> block.text.trim().takeIf { it.isNotEmpty() }?.let { text ->
-                        val holder = growing?.invoke(key, text, true)
-                        rows += ConversationRow.Text(key, text, holder?.content?.value?.blocks ?: parseMarkdown(text), holder)
+                        val shown = resolved(text, references, growing != null, here)
+                        val holder = growing?.invoke(key, shown, true)
+                        rows += ConversationRow.Text(key, plain(text, references), holder?.content?.value?.blocks ?: parseMarkdown(shown, hasPage), holder)
                     }
                     is Block.Reasoning -> block.text.trim().takeIf { it.isNotEmpty() }?.let {
                         rows += ConversationRow.Reasoning(key, it, streaming && index == message.content.lastIndex, growing?.invoke(key, it, false))
                     }
                     is Block.Image -> rows += ConversationRow.Picture(key, block)
-                    is Block.ToolCall -> rows += toolRows(key, block, message.createdAt)
-                    is Block.Compaction, is Block.Unknown -> Unit
+                    is Block.ToolCall -> rows += toolRows(key, block, references)
+                    is Block.Compaction, is Block.File, is Block.Unknown -> Unit
                 }
             }
             return rows
         }
 
-        private fun toolRows(key: String, call: Block.ToolCall, createdAt: Long): List<ConversationRow> {
-            fun tool(detail: String?, input: JsonObject?) =
-                listOf(ConversationRow.Tool(key, call.id, call.name, call.status, detail, input ?: call.arguments as? JsonObject, createdAt))
-            return when (val p = call.presentation) {
-                is Presentation.Media -> if (call.id == null || p.items.isEmpty()) {
-                    tool(null, null)
+        /** The artifact [presentation] shows, when it may be shown inline: HTML or Gen UI, following its latest version. */
+        private fun inlineCandidate(presentation: Presentation): String? =
+            (presentation as? Presentation.Artifact)?.takeIf { (it.artifactType == "html" || it.artifactType == "gen_ui") && it.shows == "latest" }?.artifactId
+
+        private fun toolRows(key: String, call: Block.ToolCall, references: References?): List<ConversationRow> {
+            if (call.name == Question.TOOL_NAME && call.id != null) {
+                // Answered, as the card the call keeps says, or else its result: it settles here.
+                // Otherwise the conversation decides (Conversation.derive).
+                val shown = call.presentation as? Presentation.UserInput
+                val answered = if (shown != null) {
+                    Question(call.id, "answered", Question.asked(call.id, call.arguments, null)?.context, shown.prompts, null, false, shown.answers)
                 } else {
-                    listOf(ConversationRow.Media(key, p.items.mapIndexed { index, item -> MediaRef(call.id, index, item) }, p.columns))
+                    Question.asked(call.id, call.arguments, call.output)?.takeIf { it.status == "answered" }
                 }
-                is Presentation.Artifact -> listOf(ConversationRow.Artifact(key, p.artifactId, p.title.orEmpty(), p.artifactType, p.version, p.shows))
-                is Presentation.Command -> tool(p.command, buildJsonObject { put("command", p.command); put("cmd", p.command) })
-                is Presentation.Exploration -> p.operations.joinToString(", ").ifEmpty { null }.let { detail ->
-                    tool(detail, detail?.let { buildJsonObject { put("file_path", it); put("path", it); put("pattern", it) } })
+                if (answered != null) return listOf(ConversationRow.Ask(askKey(call.id), answered, AskPhase.Answered))
+            }
+            val skill = if (call.name == Conversation.READ_SKILL) (call.arguments as? JsonObject)?.get("name").str else null
+            val tool = ToolUse(call.name, call.status, call.presentation, skill, call.id, ToolHint.of(call), ToolSummary.of(call.name, call.arguments))
+            return when (val p = call.presentation) {
+                is Presentation.GenUi -> listOf(ConversationRow.GenUi(key, com.slopus.happy.genui.GenUiMessage.document(p.document), tool))
+                is Presentation.Media -> if (call.id == null || p.items.isEmpty()) {
+                    listOf(ConversationRow.Tool(key, call.id, tool))
+                } else {
+                    listOf(ConversationRow.Media(key, p.items.mapIndexed { index, item -> MediaRef(call.id, index, item) }, p.columns, tool))
                 }
-                is Presentation.Search -> tool(p.query, buildJsonObject { put("query", p.query) })
-                null -> tool(null, null)
+                // Desktop's inline page, under its card: only where the call follows the latest version.
+                is Presentation.Artifact -> listOf(
+                    ConversationRow.Artifact(
+                        key, p.artifactId, p.title.orEmpty(), p.artifactType, p.version, p.shows, tool,
+                        page = if (p.shows == "latest") references?.pages?.get(p.artifactId) else null,
+                    ),
+                )
+                else -> listOf(ConversationRow.Tool(key, call.id, tool))
             }
         }
+
+        /**
+         * [text]'s Markdown with its tags and Happy links (share links among them) by the live names [references]
+         * reads, the links still to the addresses written; still [streaming], a tag only partly come is held back.
+         */
+        internal fun resolved(text: String, references: References?, streaming: Boolean, here: ((String) -> Boolean)? = null): String = when {
+            references == null -> text
+            streaming || References.mayHold(text) -> HappyReferences.markdown(text, references, streaming, here)
+            else -> text
+        }
+
+        /** [text] with its tags as words and everything else, links among it, as written: what is copied and read aloud. */
+        internal fun plain(text: String, references: References?): String =
+            if (references == null || !References.mayHold(text)) text else HappyReferences.plain(text, references)
+
+        /** Message [id]'s placeholder, and why it is one. */
+        fun undisplayable(id: String, problem: String) = ConversationRow.Undisplayable("$id:undisplayable", id, problem)
+
+        /** A question's row, one key waiting at the end or settled in its turn, so it moves rather than swaps. */
+        fun askKey(questionId: String): String = "ask:$questionId"
 
         /** What another agent said, without the addressing line the daemon puts ahead of it. */
         fun inboundText(text: String, agentId: String): String {
@@ -268,6 +540,10 @@ class ConversationRowBuilder(
                 reason = reason,
                 retryable = failure?.get("kind").str != "context_too_long",
                 resolved = failure?.get("resolution").obj != null,
+                kind = failure?.get("kind").str,
+                providerType = failure?.get("provider").obj?.get("type").str,
+                pool = failure?.get("poolName").str != null,
+                createdAt = message.createdAt,
             )
         }
 

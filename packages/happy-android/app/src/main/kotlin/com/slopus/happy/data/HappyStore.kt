@@ -264,6 +264,29 @@ class HappyStore(@Volatile private var helper: SQLiteOpenHelper) {
             buildSet { while (c.moveToNext()) add(c.getString(0)) }
         }
 
+    /**
+     * Each session's avatar descriptor as stored, by id. A watcher of every
+     * session reads only the columns it needs: a whole row carries the
+     * metadata, tens of KB a session, and hundreds of sessions read on
+     * every change ran a large account out of memory.
+     */
+    fun sessionAvatarJsons(): Map<String, String?> =
+        query("SELECT id, avatar FROM sessions", null) { c ->
+            buildMap { while (c.moveToNext()) put(c.getString(0), c.stringOrNull(1)) }
+        }
+
+    /** The projects the stored sessions link to, trimmed, without blanks. */
+    fun sessionProjectIds(): Set<String> =
+        query("SELECT DISTINCT project_id FROM sessions WHERE project_id IS NOT NULL", null) { c ->
+            buildSet { while (c.moveToNext()) c.getString(0).trim().ifEmpty { null }?.let(::add) }
+        }
+
+    /** Each session's metadata version, by id: what changed, without reading the metadata. */
+    fun sessionMetadataVersions(): Map<String, Long> =
+        query("SELECT id, metadata_version FROM sessions", null) { c ->
+            buildMap { while (c.moveToNext()) put(c.getString(0), c.getLong(1)) }
+        }
+
     /** Most recently updated first. */
     fun sessions(): List<SessionRecord> =
         query("SELECT $SESSION_COLUMNS FROM sessions ORDER BY updated_at DESC", null) { c ->
@@ -645,6 +668,19 @@ class HappyStore(@Volatile private var helper: SQLiteOpenHelper) {
     /** What the app should act on: server settings with pending changes on top (applySettings). */
     fun effectiveSettings(): JsonObject = JsonObject((settings()?.value ?: EMPTY) + pendingSettings())
 
+    /**
+     * [effectiveSettings] for a reader that must not take a broken document
+     * for a missing one (analytics' consent): throws when the stored
+     * settings or pending changes are there but can't be read.
+     */
+    fun effectiveSettingsOrThrow(): JsonObject =
+        JsonObject((strictDocument(KEY_SETTINGS) ?: EMPTY) + (strictDocument(KEY_PENDING_SETTINGS) ?: EMPTY))
+
+    private fun strictDocument(key: String): JsonObject? =
+        query("SELECT value FROM account WHERE key = ?", arrayOf(key)) { c ->
+            if (!c.moveToFirst()) null else HappyJson.parseToJsonElement(c.getString(0)).jsonObject
+        }
+
     /** Records a local settings change: it applies at once and is uploaded by the next sync. */
     fun changeSettings(delta: JsonObject) = transaction {
         savePendingSettings(JsonObject(pendingSettings() + delta))
@@ -653,6 +689,18 @@ class HappyStore(@Volatile private var helper: SQLiteOpenHelper) {
     fun profile(): JsonObject? = document(KEY_PROFILE)?.first
 
     fun saveProfile(profile: JsonObject) = putDocument(KEY_PROFILE, profile, null)
+
+    /** The account's archives, leaves and deletes not yet taken (ui/home SessionArchiver), as one JSON list; nothing observes it. */
+    fun intents(): String? = query("SELECT value FROM account WHERE key = ?", arrayOf(KEY_INTENTS)) { c -> if (c.moveToFirst()) c.getString(0) else null }
+
+    /** Keeps [value] as [intents], or removes it when null. */
+    fun saveIntents(value: String?) = transaction {
+        if (value == null) {
+            db.delete("account", "key = ?", arrayOf(KEY_INTENTS))
+        } else {
+            db.insertWithOnConflict("account", null, ContentValues().apply { put("key", KEY_INTENTS); put("value", value) }, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
 
     /** Logout: everything goes, schema stays. */
     /** Every session's stored composer document (sync/SessionComposer.kt), by session id. */
@@ -715,6 +763,7 @@ class HappyStore(@Volatile private var helper: SQLiteOpenHelper) {
         private const val KEY_SETTINGS = "settings"
         private const val KEY_PENDING_SETTINGS = "pending-settings"
         private const val KEY_PROFILE = "profile"
+        private const val KEY_INTENTS = "intents"
         private val EMPTY = JsonObject(emptyMap())
         private const val SQL_PARAMETERS = 500
 
@@ -772,9 +821,19 @@ class HappyStore(@Volatile private var helper: SQLiteOpenHelper) {
             )
         }
 
-        private const val SESSION_COLUMNS = "id, seq, created_at, updated_at, active, active_at, metadata, metadata_version, " +
-            "agent_state, agent_state_version, data_key, project_id, last_message_sent_at, avatar, avatar_revision, avatar_update_seq"
-        private const val MESSAGE_COLUMNS = "session_id, seq, id, local_id, content, created_at, updated_at"
+        /**
+         * A JSON column, or null when it is longer than [StoredJson.MAX_READ_BYTES]:
+         * a row past the cursor window cannot be read at all, and one near it
+         * is memory the chat can't spare. Only rows from before StoredJson
+         * capped what is written are that long; the next write of the record
+         * replaces them.
+         */
+        private fun bounded(column: String) =
+            "CASE WHEN length(CAST($column AS BLOB)) <= ${StoredJson.MAX_READ_BYTES} THEN $column END AS $column"
+
+        private val SESSION_COLUMNS = "id, seq, created_at, updated_at, active, active_at, ${bounded("metadata")}, metadata_version, " +
+            "${bounded("agent_state")}, agent_state_version, data_key, project_id, last_message_sent_at, avatar, avatar_revision, avatar_update_seq"
+        private val MESSAGE_COLUMNS = "session_id, seq, id, local_id, ${bounded("content")}, created_at, updated_at"
         private const val MACHINE_COLUMNS = "id, seq, created_at, updated_at, active, active_at, metadata, metadata_version, " +
             "daemon_state, daemon_state_version, data_key"
         private const val OUTBOX_COLUMNS = "local_id, session_id, kind, record, content, created_at, state, attempts, error, " +

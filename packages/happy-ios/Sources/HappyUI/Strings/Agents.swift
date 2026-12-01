@@ -15,8 +15,8 @@ extension Strings {
     // (commandPaletteResults.ts `actionRows`).
     public static let quickActions = "Quick actions"
     public static let settingsResults = "Settings"
-    public static let newWork = "New work"
-    public static let newWorkWithPicture = "New work with a picture"
+    public static let newWork = "New task"
+    public static let newWorkWithPicture = "New task with a picture"
     public static let openSettingsAction = "Open settings"
     /// `happyAgentSpaceLabel`: work is "New" until it has a name.
     public static let untitled = "New"
@@ -38,18 +38,43 @@ extension Strings {
     public static func filesNotSent(_ names: [String]) -> String {
         names.count == 1 ? "\(names[0]) wasn't attached" : "\(names.count) files weren't attached"
     }
-    public static let closeNewWork = "Close new work"
+    public static let closeNewWork = "Close new task"
     public static let leaveTask = "Leave task"
     /// A Surface's, as desktop's menu says it.
     public static let leaveSurface = "Leave"
     public static let archiveTask = "Archive task"
     public static let archiveBot = "Archive bot"
+    /// A task's or bot's swipe action, as iOS names it.
+    public static let archive = "Archive"
+    /// What a Happy Cloud server refused because of the person's role
+    /// (`403 forbidden`), or a bot it won't let go (`botRefusal`), in our
+    /// words, never the server's; nil for any other error.
+    public static func refusal(_ error: Error) -> String? {
+        if (error as? AgentClientError)?.isForbidden == true { return forbidden }
+        return botRefusal(error)
+    }
+    public static let forbidden = "You don’t have permission to do that."
+    /// In the composer's place where the person's role can't write.
+    public static let readOnlyConversation = "You can read this conversation, but you don’t have permission to send messages."
+    /// A Happy Cloud server's refusals to take a bot away
+    /// (`409 system_bot_protected`, `409 last_admin_bot`), plainly; nil
+    /// for any other error.
+    public static func botRefusal(_ error: Error) -> String? {
+        guard case .status(409, let code?, _) = error as? AgentClientError else { return nil }
+        switch code {
+        case "system_bot_protected": return "The Chief of Staff can’t be archived, deleted or made a non-admin. You can still rename it or change its picture."
+        case "last_admin_bot": return "This is the last admin bot, so it has to stay an admin. Make another bot an admin first."
+        default: return nil
+        }
+    }
     public static let archiveSubtask = "Archive subtask"
     public static let deleteSection = "Delete section"
 
     // A message from another agent (happy-desktop's AgentMessageActivity).
     public static let agentMessage = "Message"
     public static func agentMessageFrom(_ name: String) -> String { "from \(name)" }
+    /// After "Message", on the agent's message to itself.
+    public static let agentMessageToItself = "to itself"
     /// An agent this one spawned that has no title yet (`projectSubagents`).
     public static let subagent = "Subagent"
     public static let untitledAgent = "Untitled agent"
@@ -79,14 +104,8 @@ extension Strings {
     public static let connectAgent = "Connect Agent"
     public static let unsupported = "This computer's Happy Agent is too old for this app. Update it, then come back."
     public static let connecting = "Connecting…"
-    public static let offline = "Offline — showing what this phone last saw."
-    public static let unanswered = "The computer did not answer."
     /// An action the computer refused, undone here.
     public static let refused = "The computer refused that, so it was undone."
-    /// New work's first message couldn't make it; nothing was sent.
-    public static func newWorkFailed(_ kind: NewTask.Kind, _ reason: String) -> String {
-        "The \(kind == .bot ? "bot" : "task") could not be started.\(reason.isEmpty ? "" : " \(reason)") Your text and attachments are still here."
-    }
 
     // New work (MakeStuffView.tsx).
     public static let introLine = "Say what it is — it’ll find its place."
@@ -96,8 +115,8 @@ extension Strings {
     public static let newWorkTask = "Task"
     public static let newWorkBot = "Bot"
     public static let newWorkName = "Name (optional)"
-    public static let newWorkTaskNote = "A task names itself from its first message unless you name it."
-    public static let newWorkBotNote = "A bot is one lasting conversation with a folder of its own."
+    public static let newWorkTaskNote = "A task is one piece of work, big or small. It can reach across several projects and hand parts off to subtasks."
+    public static let newWorkBotNote = "A bot is like a colleague: one lasting conversation with a folder of its own. Tell it what to do in your first message."
 
     // The working line (AgentWorkingStatus.tsx, happyAgentConnection's `activityOf`).
     public static let phaseWaitingForModel = "Waiting for model"
@@ -130,17 +149,25 @@ extension Strings {
     public static let handled = "Handled"
     public static func switchAndContinue(_ target: String) -> String { "Switch to \(target) and continue" }
     public static func switched(_ target: String) -> String { "Switched to \(target)" }
+    /// A message that doesn't match the protocol schema, in its place.
+    public static let messageFailedToDisplay = "Hey, this message failed to display."
+    public static let reportBug = "Report bug"
+    /// Its bug report on GitHub, filled in: which agent and message, when
+    /// their IDs are plain, and where and how it failed, never what it said.
+    public static func messageFailedReport(agentId: String?, messageId: String?, problem: String) -> (title: String, body: String) {
+        let body = """
+        A message in a conversation failed to display on iOS.
+
+        - Agent: \(agentId ?? "unknown")
+        - Message: \(messageId ?? "unknown")
+        - Problem: \(problem)
+        """
+        return ("iOS: a message failed to display", body)
+    }
     /// Under a long message cut to its first lines, and opened (desktop's).
     public static let showFull = "Show full"
     public static let showLess = "Show less"
 
-
-    // A Surface on the phone: read, and a todo added.
-    public static let addTodo = "Add a todo"
-    public static let noTodos = "Nothing here yet."
-    public static let todoDone = "done"
-    public static let emptyDocument = "This document is empty."
-    public static let openOnComputer = "Open this on your computer to use it."
 
     // Pictures and recordings in a conversation.
     public static let picture = "Picture"
@@ -199,7 +226,11 @@ extension Strings {
         case "image": "Image"
         case "image_series": "Image series"
         case "video": "Video"
-        case "document": "Document"
+        case "document": "File"
+        case "rich_document": "Document"
+        case "todo": "Todo list"
+        case "calendar": "Calendar"
+        case "gen_ui": "Gen UI"
         default: "Artifact"
         }
     }
@@ -275,6 +306,12 @@ extension Strings {
 
     public static let provider = "Provider"
     public static let effort = "Effort"
+    /// Desktop's Speed menu; its choices are named by the computer.
+    public static let speed = "Speed"
+    /// The effort chip's name when it opens the speeds too.
+    public static let effortAndSpeedKind = "Effort and speed"
+    /// The effort chip with a speed other than the default: "High · Fast".
+    public static func effortAndSpeed(_ effort: String, _ speed: String) -> String { "\(effort) · \(speed)" }
     public static let modelsNotConfigured = "Models not configured"
     public static let hiddenAccount = "Hidden account. It still works; it’s only kept out of the lists."
     public static func accountRemoved(_ name: String) -> String { "The \(name) account is no longer configured on this Happy Agent." }
@@ -298,6 +335,8 @@ extension Strings {
     /// The lists' names, as desktop labels its panels.
     public static let selectModel = "Select model"
     public static let selectEffort = "Select effort"
+    public static let selectSpeed = "Select speed"
+    public static let selectEffortAndSpeed = "Select effort and speed"
     public static func accountsOf(_ service: String) -> String { "\(service) account" }
     /// A service's heading, read aloud: its account and each window it shows.
     public static func headingLabel(_ service: String, _ account: String, _ windows: [String]) -> String {

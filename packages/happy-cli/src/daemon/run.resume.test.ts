@@ -19,7 +19,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('axios', () => ({ default: { get: mocks.get } }));
 vi.mock('os', async (importOriginal) => {
   const original = await importOriginal<typeof import('os')>();
-  return { ...original, default: { ...original, homedir: () => process.env.HAPPY_HOME_DIR! } };
+  return { ...original, default: { ...original, homedir: () => process.env.HAPPY_HOME_DIR!, uptime: () => 1 } };
 });
 vi.mock('fs/promises', () => ({ default: { access: mocks.access } }));
 vi.mock('@/ui/logger', () => ({ logger: mocks.logger }));
@@ -44,7 +44,7 @@ vi.mock('./controlClient', () => ({
 vi.mock('./controlServer', () => ({ startDaemonControlServer: async (options: any) => {
   mocks.webhook = options.onHappySessionWebhook;
   mocks.children = options.getChildren;
-  return { port: 0, stop: vi.fn() };
+  return { port: 0, controlToken: 'test-control-token', stop: vi.fn() };
 } }));
 vi.mock('@/api/api', () => ({ ApiClient: { create: async () => ({
   getOrCreateMachine: async () => ({ id: 'machine-1' }),

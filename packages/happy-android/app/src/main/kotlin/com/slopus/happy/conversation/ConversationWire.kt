@@ -85,11 +85,61 @@ data class MediaItem(
 /** What a tool call showed the person (`presentation`), when the daemon typed it. */
 sealed interface Presentation {
     data class Command(val command: String, val output: String?) : Presentation
-    data class Exploration(val operations: List<String>) : Presentation
-    data class Search(val query: String, val target: String) : Presentation
+    /** The steps of a look around: `list` a target, `read` a file by name, `search` by command, query and path. */
+    data class Exploration(val operations: List<Operation>) : Presentation {
+        data class Operation(
+            val kind: String,
+            val name: String? = null,
+            val target: String? = null,
+            val command: String? = null,
+            val query: String? = null,
+            val path: String? = null,
+        )
+
+        companion object {
+            /** Files read, by name. */
+            fun reads(vararg names: String) = Exploration(names.map { Operation("read", name = it) })
+        }
+    }
+    /** A web or X search (`target` `web` or `x`); the [sources] it drew from come with its end. */
+    data class Search(val query: String, val target: String, val sources: List<Source> = emptyList()) : Presentation {
+        data class Source(val title: String, val url: String)
+    }
     /** [columns] is the grid the producer asked for (`layout` `{type: "columns", columns}`, 1 or 2), else 0: justified rows. */
     data class Media(val items: List<MediaItem>, val columns: Int = 0) : Presentation
     data class Artifact(val artifactId: String, val artifactType: String?, val title: String?, val version: Int?, val shows: String? = null) : Presentation
+    /** A compiled render document carried by this tool call, without an artifact. */
+    data class GenUi(val document: JsonElement?) : Presentation
+    /** An answered question as the person was shown it, and the values they gave (`user_input`). */
+    data class UserInput(val prompts: List<Question.Prompt>, val answers: Map<String, List<String>>) : Presentation
+    /**
+     * Files a call changed (`file_diff`): `kind` is `add`, `delete` or
+     * `update`, [File.added] and [File.deleted] the whole file's totals, and
+     * [File.hunks] the lines as the daemon kept them (at most 500 a call,
+     * [File.omittedLines] past that; [omittedFiles] past 20 files).
+     */
+    data class FileDiff(val files: List<File>, val omittedFiles: Int = 0) : Presentation {
+        data class File(
+            val path: String,
+            val kind: String,
+            val added: Int? = null,
+            val deleted: Int? = null,
+            val hunks: List<Hunk> = emptyList(),
+            /** The daemon's name for its language, for colour. */
+            val language: String? = null,
+            val omittedLines: Int = 0,
+        )
+
+        /** A run of lines; a start is one-based, zero for the side a whole-file add or delete lacks. */
+        data class Hunk(val oldStart: Int, val newStart: Int, val lines: List<Line>)
+
+        /** `kind` is `context`, `add` or `delete`. */
+        data class Line(val kind: String, val text: String)
+    }
+    /** A subagent started (`agent_spawn`), with its model's name when said. */
+    data class AgentSpawn(val model: String?) : Presentation
+    /** What was typed into a background terminal (`background_terminal_interaction`), and the command it runs. */
+    data class Terminal(val input: String, val command: String?) : Presentation
 
     companion object {
         fun parse(value: JsonElement?): Presentation? {
@@ -99,12 +149,73 @@ sealed interface Presentation {
                 "exploration" -> Exploration(
                     o["operations"].arr.orEmpty().mapNotNull { op ->
                         val operation = op.obj ?: return@mapNotNull null
-                        operation["name"].str ?: operation["target"].str ?: operation["query"].str ?: operation["command"].str
+                        Exploration.Operation(
+                            kind = operation["kind"].str ?: "search",
+                            name = operation["name"].str,
+                            target = operation["target"].str,
+                            command = operation["command"].str,
+                            query = operation["query"].str,
+                            path = operation["path"].str,
+                        )
                     },
                 )
-                "search" -> Search(o["query"].str ?: return null, o["target"].str ?: "web")
+                "search" -> Search(
+                    o["query"].str ?: return null,
+                    o["target"].str ?: "web",
+                    o["sources"].arr.orEmpty().mapNotNull { value ->
+                        val source = value.obj ?: return@mapNotNull null
+                        Search.Source(source["title"].str.orEmpty(), source["url"].str ?: return@mapNotNull null)
+                    },
+                )
                 "media" -> Media(o["items"].arr.orEmpty().mapNotNull(MediaItem::parse), columns(o["layout"]))
                 "artifact" -> Artifact(o["artifactId"].str ?: return null, o["artifactType"].str, o["title"].str, o["version"].num?.toInt(), o["shows"].str)
+                "gen_ui" -> GenUi(o["document"])
+                "user_input" -> UserInput(
+                    o["questions"].arr.orEmpty().mapNotNull { value ->
+                        val q = value.obj ?: return@mapNotNull null
+                        Question.Prompt(
+                            id = q["id"].str ?: return@mapNotNull null,
+                            header = q["header"].str,
+                            question = q["question"].str.orEmpty(),
+                            multiSelect = q["multiSelect"].bool ?: false,
+                            options = q["options"].arr.orEmpty().mapNotNull { option ->
+                                option.obj?.let { opt -> opt["label"].str?.let { Question.Option(it, opt["description"].str?.takeIf(String::isNotEmpty)) } }
+                            },
+                            secret = null,
+                        )
+                    }.takeIf { it.isNotEmpty() } ?: return null,
+                    o["answers"].obj?.let(Question::answersOf).orEmpty(),
+                )
+                "file_diff" -> FileDiff(
+                    o["files"].arr.orEmpty().mapNotNull { value ->
+                        val file = value.obj ?: return@mapNotNull null
+                        FileDiff.File(
+                            path = file["path"].str ?: return@mapNotNull null,
+                            kind = file["kind"].str ?: "update",
+                            added = file["added"].num?.toInt(),
+                            deleted = file["deleted"].num?.toInt(),
+                            hunks = file["hunks"].arr.orEmpty().mapNotNull { hunk ->
+                                val h = hunk.obj ?: return@mapNotNull null
+                                FileDiff.Hunk(
+                                    oldStart = h["oldStart"].num?.toInt() ?: 0,
+                                    newStart = h["newStart"].num?.toInt() ?: 0,
+                                    lines = h["lines"].arr.orEmpty().mapNotNull { line ->
+                                        val l = line.obj ?: return@mapNotNull null
+                                        FileDiff.Line(l["kind"].str ?: return@mapNotNull null, l["text"].str.orEmpty())
+                                    },
+                                )
+                            },
+                            language = file["language"].str,
+                            omittedLines = file["omittedLines"].num?.toInt() ?: 0,
+                        )
+                    },
+                    o["omittedFiles"].num?.toInt() ?: 0,
+                )
+                "agent_spawn" -> AgentSpawn(o["model"].obj?.get("name").str)
+                "background_terminal_interaction" -> Terminal(o["input"].str.orEmpty(), o["command"].str)
+                // Chat onboarding is deferred; future widgets belong in Settings, top-level
+                // MCP-app-like tools, or a general Card/Button/Text/Column UI system.
+                // Historical and unknown presentations leave the call as a generic tool row.
                 else -> null
             }
         }
@@ -117,14 +228,126 @@ sealed interface Presentation {
     }
 }
 
+/**
+ * How the automatic reviewer judged a call (`review`): `allowed` or
+ * `denied` with its [risk] (`low` to `critical`) and how strongly the
+ * conversation asked for it ([userAuthorization]); or `unproven`, with
+ * why no decision could be made ([kind]: `timed_out` or `unavailable`).
+ */
+data class ToolReview(
+    val outcome: String,
+    val reason: String,
+    val risk: String? = null,
+    val userAuthorization: String? = null,
+    val kind: String? = null,
+) {
+    companion object {
+        fun parse(value: JsonElement?): ToolReview? {
+            val o = value.obj ?: return null
+            return ToolReview(
+                outcome = o["outcome"].str ?: return null,
+                reason = o["reason"].str.orEmpty(),
+                risk = o["risk"].str,
+                userAuthorization = o["userAuthorization"].str,
+                kind = o["kind"].str,
+            )
+        }
+    }
+}
+
+/** A tool call's raw data as the phone keeps it: every string at most [LIMIT] long. */
+object ToolData {
+    /** UTF-16 units a raw string keeps; a longer one ends in [MARK]. */
+    const val LIMIT = 32_000
+    const val MARK = "\n…"
+
+    class Bounded(val value: JsonElement, val cut: Boolean)
+
+    fun bound(value: JsonElement): Bounded {
+        var cut = false
+        fun walk(element: JsonElement): JsonElement = when (element) {
+            is JsonObject -> JsonObject(element.mapValues { (_, child) -> walk(child) })
+            is kotlinx.serialization.json.JsonArray -> kotlinx.serialization.json.JsonArray(element.map(::walk))
+            is JsonPrimitive -> if (element.isString && element.content.length > LIMIT) {
+                cut = true
+                JsonPrimitive(element.content.take(LIMIT) + MARK)
+            } else {
+                element
+            }
+            else -> element
+        }
+        val bounded = walk(value)
+        return Bounded(if (cut) bounded else value, cut)
+    }
+}
+
 /** One content block. Unknown types are kept by name so a message still reads in order. */
 sealed interface Block {
     data class Text(val text: String) : Block
     data class Reasoning(val text: String) : Block
     /** `data` is base64; history may leave a large picture's bytes out, and then it is [Unknown]. */
     data class Image(val mimeType: String, val data: String) : Block
-    /** [arguments] are the raw input, sent only where no presentation stands for it. */
-    data class ToolCall(val id: String?, val name: String, val status: String, val presentation: Presentation?, val arguments: JsonElement? = null) : Block
+    /**
+     * [arguments] and [result] are the raw data, which history leaves out
+     * where a presentation stands for it (`omitToolData`); a string in them
+     * past [ToolData.LIMIT] is cut, and then [cut] says so and the whole call
+     * is read again when opened. A question ([Question.TOOL_NAME]) also
+     * keeps its result's [output], which says how it was answered.
+     * [review] and [elevated] come together, for a call that crossed the
+     * automatic review.
+     */
+    data class ToolCall(
+        val id: String?,
+        val name: String,
+        val status: String,
+        val presentation: Presentation?,
+        val arguments: JsonElement? = null,
+        val output: String? = null,
+        val result: JsonElement? = null,
+        val review: ToolReview? = null,
+        val elevated: Boolean? = null,
+        val cut: Boolean = false,
+    ) : Block {
+        val running: Boolean get() = status == "running"
+        val failed: Boolean get() = status == "failed"
+    }
+    /**
+     * An attachment a person's message carries (`file`): its id, name, and
+     * what the computer adds; Happy Cloud's older ones have no [kind] or
+     * picture fields.
+     */
+    data class File(
+        val attachment: String,
+        val name: String,
+        val mimeType: String? = null,
+        val size: Long? = null,
+        val kind: String? = null,
+        val width: Double? = null,
+        val height: Double? = null,
+        val thumbhash: String? = null,
+        val scale: Double? = null,
+    ) : Block {
+        /** As the media a tool presents: block [index] of message [messageId]. An unknown kind is a file. */
+        fun ref(messageId: String, index: Int): MediaRef = MediaRef(
+            messageId,
+            index,
+            MediaItem(
+                kind = kind?.takeIf { it in KINDS } ?: "file",
+                name = name,
+                mimeType = mimeType.orEmpty(),
+                width = width,
+                height = height,
+                scale = scale,
+                thumbhash = thumbhash,
+                size = size?.toDouble(),
+            ),
+            attachment,
+        )
+
+        private companion object {
+            val KINDS = setOf("image", "video", "document", "file")
+        }
+    }
     /** One context compaction, inside a service message: `running`, then `completed` or `failed`. */
     data class Compaction(val status: String) : Block
     data class Unknown(val type: String) : Block
@@ -140,13 +363,32 @@ sealed interface Block {
                     val data = o["data"].str
                     if (mimeType != null && data != null) Image(mimeType, data) else Unknown(type)
                 }
-                "tool_call" -> ToolCall(
-                    id = o["id"].str,
-                    name = o["name"].str.orEmpty(),
-                    status = o["status"].str ?: "running",
-                    presentation = Presentation.parse(o["presentation"]),
-                    arguments = o["arguments"]?.takeIf { it is JsonObject },
-                )
+                "tool_call" -> {
+                    val name = o["name"].str.orEmpty()
+                    val arguments = o["arguments"]?.takeIf { it is JsonObject }?.let(ToolData::bound)
+                    val result = o["result"]?.takeIf { it !is JsonNull }?.let(ToolData::bound)
+                    ToolCall(
+                        id = o["id"].str,
+                        name = name,
+                        status = o["status"].str ?: "running",
+                        presentation = Presentation.parse(o["presentation"]),
+                        arguments = arguments?.value,
+                        output = if (name == Question.TOOL_NAME) o["result"].obj?.get("output").str else null,
+                        result = result?.value,
+                        review = ToolReview.parse(o["review"]),
+                        elevated = o["elevated"].bool,
+                        cut = arguments?.cut == true || result?.cut == true,
+                    )
+                }
+                "file" -> {
+                    val attachment = o["attachment"].str
+                    val name = o["name"].str
+                    if (attachment != null && name != null) {
+                        File(attachment, name, o["mimeType"].str, o["size"].num?.toLong(), o["kind"].str, o["width"].num, o["height"].num, o["thumbhash"].str, o["scale"].num)
+                    } else {
+                        Unknown(type)
+                    }
+                }
                 "compaction" -> Compaction(o["status"].str ?: "running")
                 else -> Unknown(type)
             }
@@ -164,13 +406,60 @@ data class Message(
     val status: String? = null,
     val runId: String? = null,
     val senderAgentId: String? = null,
+    /** Why an agent wrote it, in a line: a message an agent sent itself names what it is (`metadata.senderAgentExplanation`). */
+    val senderAgentExplanation: String? = null,
+    /** A pipeline run's result told to the agent that started it (`metadata.pipelineRun`), kept as sent; [com.slopus.happy.pipelines.PipelineRunNotice] reads it. */
+    val pipelineRun: JsonObject? = null,
+    /** A Gen UI action's result the computer told the origin agent with (`metadata.genUiAction`), kept as sent; [com.slopus.happy.genui.GenUiActionResult] reads it. */
+    val genUiAction: JsonObject? = null,
+    /** On a team's computer, the member who wrote a person's message (`metadata.userId`, named by `GET /v0/users`). */
+    val userId: String? = null,
     /** An error service message's typed failure, kept as sent. */
     val failure: JsonObject? = null,
     val error: JsonObject? = null,
+    /**
+     * Why the computer's copy isn't a protocol message ([MessageCheck]), when
+     * it isn't: it is drawn as one placeholder row, and nothing else of it is kept.
+     */
+    val undisplayable: String? = null,
+    /**
+     * [id] is this phone's own, given a placeholder the computer sent with no
+     * ID (`<runId>:<index>`): a row's identity, never asked of the computer.
+     */
+    val localId: Boolean = false,
 ) {
     val text: String get() = content.filterIsInstance<Block.Text>().joinToString("\n") { it.text }
 
+    /** The ID the computer knows this message by; null for one it sent without. */
+    val serverId: String? get() = id.takeUnless { localId }
+
+
     companion object {
+        /**
+         * A message as a computer sent it, checked against the protocol first:
+         * one that fails keeps only where it stands (its ID, else [fallbackId],
+         * role, time, status and run) and why ([undisplayable]), so the
+         * messages around it read on.
+         */
+        fun decode(value: JsonElement?, fallbackId: String): Message {
+            val problem = MessageCheck.problem(value)
+                ?: parse(value)?.let { return it.copy(undisplayable = null) }
+                ?: "message: unreadable"
+            val o = value.obj
+            val id = o?.get("id").str
+            return Message(
+                id = id ?: fallbackId,
+                localId = id == null,
+                role = o?.get("role").str ?: "agent",
+                createdAt = o?.get("createdAt").long ?: 0,
+                content = emptyList(),
+                status = o?.get("status").str,
+                runId = o?.get("runId").str,
+                undisplayable = problem,
+            )
+        }
+
+        /** A message as this phone kept it, or one already checked: read as far as it goes. */
         fun parse(value: JsonElement?): Message? {
             val o = value.obj ?: return null
             return Message(
@@ -181,34 +470,63 @@ data class Message(
                 status = o["status"].str,
                 runId = o["runId"].str,
                 senderAgentId = o["metadata"].obj?.get("senderAgentId").str,
+                senderAgentExplanation = o["metadata"].obj?.get("senderAgentExplanation").str,
+                pipelineRun = o["metadata"].obj?.get("pipelineRun").obj,
+                genUiAction = o["metadata"].obj?.get("genUiAction").obj,
+                userId = o["metadata"].obj?.get("userId").str,
                 failure = o["failure"].obj,
                 error = o["error"].obj,
+                undisplayable = o["undisplayable"].str,
+                localId = o["localId"].bool == true,
             )
         }
     }
 }
 
-/** A run of history: the messages one turn of work holds, oldest first. */
-data class Run(val id: String, val status: String, val startedAt: Long?, val messages: List<Message>) {
+/**
+ * A run of history: the messages one turn of work holds, oldest first, and
+ * once it ended when and why (`completed`, `steering`, `abort`, `error`,
+ * `compaction`). One the server stored already finished, outside any turn
+ * (`kind: "standalone"`), is no turn of work: a message the server wrote
+ * itself with no run open lives in one.
+ */
+data class Run(
+    val id: String,
+    val status: String,
+    val startedAt: Long?,
+    val messages: List<Message>,
+    val endedAt: Long? = null,
+    val reason: String? = null,
+    val standalone: Boolean = false,
+) {
     companion object {
-        fun parse(value: JsonElement?): Run? {
+        /** [checked]: from a computer, each message checked on its own ([Message.decode]); else as this phone kept it. */
+        fun parse(value: JsonElement?, checked: Boolean = true): Run? {
             val o = value.obj ?: return null
+            val id = o["id"].str ?: return null
+            val messages = o["messages"].arr.orEmpty()
             return Run(
-                id = o["id"].str ?: return null,
+                id = id,
                 status = o["status"].str ?: "completed",
                 startedAt = o["startedAt"].long,
-                messages = o["messages"].arr.orEmpty().mapNotNull(Message::parse),
+                messages = if (checked) messages.mapIndexed { index, message -> Message.decode(message, "$id:$index") } else messages.mapNotNull(Message::parse),
+                endedAt = o["endedAt"].long,
+                reason = o["reason"].str,
+                standalone = standalone(o),
             )
         }
+
+        /** Whether a run object, in history or an event, says it is a standalone one. */
+        fun standalone(run: JsonObject): Boolean = run["kind"].str == "standalone"
     }
 }
 
 /** `GET /v0/agents/:id/messages`: whole runs, oldest first. */
-data class MessagesPage(val runs: List<Run>, val hasMore: Boolean) {
+data class MessagesPage(val runs: List<Run>, val hasMore: Boolean, val cursor: String? = null) {
     companion object {
         fun parse(value: JsonElement?): MessagesPage? {
             val o = value.obj ?: return null
-            return MessagesPage(o["runs"].arr?.mapNotNull(Run::parse) ?: return null, o["hasMore"].bool ?: false)
+            return MessagesPage(o["runs"].arr?.mapNotNull { Run.parse(it) } ?: return null, o["hasMore"].bool ?: false, o["cursor"].str)
         }
     }
 }
@@ -293,8 +611,20 @@ data class AgentInfo(
     }
 }
 
-/** `GET /v0/agents/:id/bootstrap`: the agent, its mode and draft, and what waits to be taken. */
-data class Bootstrap(val agent: AgentInfo, val mode: Mode?, val draft: Draft?, val pending: List<Message>, val cursor: String?) {
+/**
+ * `GET /v0/agents/:id/bootstrap`: the agent, its mode and draft, what waits
+ * to be taken, and its slash commands (null from a daemon that sends none).
+ */
+data class Bootstrap(
+    val agent: AgentInfo,
+    val mode: Mode?,
+    val draft: Draft?,
+    val pending: List<Message>,
+    val cursor: String?,
+    val slashCommands: List<SlashCommand>? = null,
+    /** The conversation's latest context measurement; null until the provider reported one. */
+    val context: ContextMeasurement? = null,
+) {
     companion object {
         fun parse(value: JsonElement?): Bootstrap? {
             val o = value.obj ?: return null
@@ -302,8 +632,10 @@ data class Bootstrap(val agent: AgentInfo, val mode: Mode?, val draft: Draft?, v
                 agent = AgentInfo.parse(o["agent"]) ?: return null,
                 mode = Mode.parse(o["mode"]),
                 draft = Draft.parse(o["draft"]),
-                pending = o["pending"].arr.orEmpty().mapNotNull(Message::parse),
+                pending = o["pending"].arr.orEmpty().mapIndexed { index, message -> Message.decode(message, "pending:$index") },
                 cursor = o["cursor"].str,
+                slashCommands = SlashCommand.parseAll(o["slashCommands"]),
+                context = ContextMeasurement.parse(o["context"]),
             )
         }
     }
@@ -321,6 +653,8 @@ data class Question(
     /** Who asks for permission, by display name; null for the agent's own question. */
     val permissionFrom: String?,
     val isPermission: Boolean,
+    /** Each prompt's values by its ID, once answered. */
+    val answers: Map<String, List<String>>? = null,
 ) {
     data class Option(val label: String, val description: String?)
 
@@ -351,6 +685,93 @@ data class Question(
     val answerable: Boolean get() = prompts.isNotEmpty()
 
     companion object {
+        /** The tool that asks a question; its call's ID is the question's. */
+        const val TOOL_NAME = "request_user_input"
+
+        /**
+         * A question as its call asked it (`request_user_input` arguments)
+         * and, from the result the agent was given (`formatUserInputForModel`),
+         * how it was answered; null when the call says neither (iOS
+         * 7f6355041 `AgentWire.Question.asked`).
+         */
+        fun asked(id: String, arguments: JsonElement?, output: String?): Question? {
+            val args = arguments.obj ?: return null
+            // One question may come bare, as the batch's `question_1`.
+            val entries = args["questions"].arr?.takeIf { it.isNotEmpty() }
+                ?: args.takeIf { it["question"].str != null }?.let { listOf(it) }
+                ?: return null
+            val prompts = entries.mapIndexed { offset, entry ->
+                val e = entry.obj ?: return null
+                val question = e["question"].str ?: return null
+                // Options come as a list, or as `{ choices, multiSelect }`.
+                val options = e["options"]
+                val choices = options.arr ?: options.obj?.get("choices").arr
+                Prompt(
+                    id = e["id"].str ?: "question_${offset + 1}",
+                    header = e["header"].str,
+                    question = question,
+                    multiSelect = e["multiSelect"].bool ?: options.obj?.get("multiSelect").bool ?: false,
+                    options = choices.orEmpty().mapNotNull { choice ->
+                        choice.obj?.get("label").str?.let { Option(it, choice.obj?.get("description").str) }
+                    },
+                    secret = null,
+                )
+            }
+            val asked = Question(id, "pending", args["context"].str, prompts, null, false)
+            if (output == null) return asked
+            if (!output.contains("\nStatus: Answered")) return asked.copy(status = "canceled")
+            return asked.copy(status = "answered", answers = answers(output, prompts))
+        }
+
+        /**
+         * Each prompt's values from a result's `Answer:` section: `id: value`
+         * lines, a value `Selected: a, b` then any text typed under it.
+         */
+        internal fun answers(output: String, prompts: List<Prompt>): Map<String, List<String>> {
+            val start = output.indexOf("\nAnswer:\n").takeIf { it >= 0 } ?: return emptyMap()
+            val lines = output.substring(start + "\nAnswer:\n".length).split("\n")
+            val values = LinkedHashMap<String, MutableList<String>>()
+            var current: String? = null
+            for (line in lines) {
+                val prompt = prompts.firstOrNull { line.startsWith("${it.id}: ") }
+                when {
+                    prompt != null -> {
+                        current = prompt.id
+                        values[prompt.id] = mutableListOf(line.substring(prompt.id.length + 2))
+                    }
+                    current != null -> values.getOrPut(current) { mutableListOf() } += line
+                    // A single question's answer carries no ID.
+                    prompts.size == 1 -> {
+                        current = prompts[0].id
+                        values[prompts[0].id] = mutableListOf(line)
+                    }
+                }
+            }
+            val answers = LinkedHashMap<String, List<String>>()
+            for (prompt in prompts) {
+                val body = values[prompt.id]?.takeIf { it.isNotEmpty() } ?: continue
+                val picked = ArrayList<String>()
+                var rest: List<String> = body
+                if (body[0].startsWith("Selected: ")) {
+                    val selected = body[0].removePrefix("Selected: ")
+                    // Labels may hold ", " themselves: the known ones are read whole.
+                    picked += prompt.options.map { it.label }.filter {
+                        selected == it || selected.startsWith("$it, ") || selected.endsWith(", $it") || selected.contains(", $it, ")
+                    }
+                    if (picked.isEmpty()) picked += selected.split(", ")
+                    rest = body.drop(1)
+                }
+                val text = rest.joinToString("\n").trim()
+                if (text.isNotEmpty()) picked += text
+                answers[prompt.id] = picked
+            }
+            return answers
+        }
+
+        /** `{ promptId: [values] }`, as `answers` and `question.updated` carry them. */
+        fun answersOf(value: JsonObject): Map<String, List<String>> =
+            value.mapValues { (_, values) -> values.arr.orEmpty().mapNotNull { it.str } }
+
         fun parse(value: JsonElement?): Question? {
             val o = value.obj ?: return null
             val permission = o["permissionRequest"].obj
@@ -383,6 +804,7 @@ data class Question(
                 },
                 permissionFrom = permission?.let { it["serverTitle"].str ?: it["server"].str },
                 isPermission = permission != null,
+                answers = o["answers"].obj?.let(::answersOf),
             )
         }
     }
@@ -413,6 +835,3 @@ data class SecretSummary(
         }
     }
 }
-
-/** One todo of a todo list Surface. */
-data class Todo(val id: String, val text: String, val done: Boolean)

@@ -2,6 +2,7 @@ package com.slopus.happy.agent
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 
@@ -62,14 +63,24 @@ data class WireBot(
     val id: String,
     val name: String,
     val username: String? = null,
+    val isAdmin: Boolean? = null,
     val systemKey: String? = null,
     val workspaceId: String? = null,
     val status: String = "active",
     val avatar: WireAvatar? = null,
+    /** On Happy Cloud, the caller's own conversation with it, a personal bot's included. */
     val agent: WireAgent? = null,
     val orderKey: String? = null,
     val version: String,
     val archivedAt: Long? = null,
+    /** Happy Cloud's `shared` or `personal` ([BotKind]), apart from [isAdmin]; absent from a Happy Agent daemon. */
+    val kind: String? = null,
+    /** The caller may change its name, picture and [instructions]; absent is false. */
+    val editable: Boolean? = null,
+    /** What it is told to be, outside any file; only where [editable]. */
+    val instructions: String? = null,
+    /** The definition its conversations run on, counted up with each change. */
+    val revision: Int? = null,
 )
 
 @Serializable
@@ -123,8 +134,9 @@ data class WireWorkspace(
 @Serializable
 data class WireProfilePhoto(val thumbhash: String? = null)
 
+/** `GET /v0/profile`'s person: [email] is a team member's, as the server has it. */
 @Serializable
-data class WireProfile(val userId: String? = null, val name: String? = null, val photo: WireProfilePhoto? = null, val version: String? = null)
+data class WireProfile(val userId: String? = null, val name: String? = null, val photo: WireProfilePhoto? = null, val version: String? = null, val email: String? = null)
 
 /**
  * `GET /v0/bootstrap/desktop`, the part home reads: everything is kept as
@@ -132,6 +144,9 @@ data class WireProfile(val userId: String? = null, val name: String? = null, val
  */
 @Serializable
 data class WireDesktopBootstrap(
+    val health: JsonObject? = null,
+    val config: JsonObject? = null,
+    val teammates: JsonArray? = null,
     val projects: List<JsonObject> = emptyList(),
     val workspaces: List<JsonObject> = emptyList(),
     val bots: List<JsonObject> = emptyList(),
@@ -147,6 +162,8 @@ data class WireDesktopBootstrap(
      */
     val userSettings: List<JsonObject>? = null,
     val cursor: String? = null,
+    /** The person's open Feed entries; null from a daemon, or for a person, without a Feed. */
+    val feedUnread: Int? = null,
 )
 
 /** `x` of [o] when it is a JSON string. */

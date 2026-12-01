@@ -10,7 +10,7 @@ import UIKit
 ///
 /// The files are desktop's own, compacted back to the exact bytes its
 /// `assets/animations/PROVENANCE.md` records, so iOS and Android ship the
-/// same five files. See `Resources/Animations/PROVENANCE.md`.
+/// same files; the TV is the sticker Kirill chose. See `Resources/Animations/PROVENANCE.md`.
 ///
 /// Errors, offline, and small inline tiles get no picture, as on desktop:
 /// a glyph at most.
@@ -25,14 +25,49 @@ public enum StateScene: String, CaseIterable, Sendable {
     case sparkles
     /// We are looking, and there is nothing found yet (search).
     case owl
+    /// The first screen's slides (desktop's welcome deck): a team in one
+    /// session, and every agent in one app.
+    case alienMonster = "alien-monster"
+    case llama
+    /// The screen after Start: Happy on the computer (a 📺 sticker).
+    case tv
+    /// Supporting Happy every month, which comes with voice time: Settings'
+    /// Support Happy row (a 🧋 sticker; `PROVENANCE.md`).
+    case boba
+    /// Voice: what voice does and what it costs, voice's welcome and paywall
+    /// sheets (a 🎙️ sticker; `PROVENANCE.md`).
+    case podcastMic = "podcast-mic"
+    /// Nothing made yet where what agents make is kept: the Artifacts list
+    /// with none (a 🎟️ sticker; `PROVENANCE.md`).
+    case tickets
+    /// A task about to be made: over new work's Task (a 🪄 sticker;
+    /// `PROVENANCE.md`). A bot stands under the `robot`.
+    case magicWand = "magic-wand"
+    /// Happy Cloud's welcome (desktop's CLOUD_SLIDES): permissions, and its
+    /// source shared with those who review it.
+    case closedLock = "closed-lock"
+    case openHands = "open-hands"
+    /// Happy Cloud's own: over Your servers.
+    case cloudVariation = "cloud-variation"
+
+    /// Whether it rests on its first frame rather than its last: the magic
+    /// wand, a loop whose ends are the same still wand, so a tap plays its
+    /// whole spell from the start. Such a scene plays only when asked, from
+    /// the start to the end once, and then shows its first frame again.
+    var restsOnFirstFrame: Bool {
+        self == .magicWand
+    }
 }
 
 /// One state picture in a fixed square, drawn the way desktop draws it
 /// (`LottieScene`).
 ///
-/// It never loops. The scene plays once when the state it illustrates
+/// It never loops; this is the rule for every animated emoji and sticker
+/// in the app, so any new one is a scene drawn here. The scene plays once when the state it illustrates
 /// appears and then holds its last frame, which for every animation is the
-/// pose it was drawn to return to, so the held picture is worth holding.
+/// pose it was drawn to return to, so the held picture is worth holding. A
+/// scene whose last frame isn't that pose rests on its first instead
+/// (`StateScene.restsOnFirstFrame`), and moves only when asked.
 /// After that it moves only when a reader asks: a tap, or the accessibility
 /// action. A replay is refused while one is running, so a repeated tap
 /// cannot turn "again" into a loop.
@@ -72,12 +107,14 @@ public final class StateSceneView: UIView {
     public var scene: StateScene {
         didSet {
             guard scene != oldValue else { return }
-            load()
+            load(switching: true)
         }
     }
 
     private let animationView: LottieAnimationView
     private let play: Play
+    /// Drawn in the first frame it is on screen (`init(immediate:)`).
+    private let immediate: Bool
     /// Only the main actor touches this; it is `nonisolated(unsafe)` so
     /// that `deinit` can cancel without being an isolated deinit, which on
     /// 26.3 is the shape behind the malloc abort the Watch screens hit.
@@ -87,11 +124,28 @@ public final class StateSceneView: UIView {
     private var hasPlayed = false
     /// True between asking Lottie to play and its completion.
     private var isPlaying = false
+    /// Read, and waiting to go on screen (`waits`).
+    private var pending: LottieAnimation?
 
-    public init(scene: StateScene, size: CGFloat, play: Play = .onAppear, replayLabel: String) {
+    /// It waits to go on screen: its animation, once read, stays off the
+    /// layer tree until this turns false. For a scene no one can see yet (a
+    /// drift scene before its fade, a slide out of view): going on screen
+    /// builds its layers and commits their animations on the main thread,
+    /// tens of milliseconds for the larger scenes, so a screen with many
+    /// brings them on one by one rather than all in its push.
+    var waits = false {
+        didSet { if !waits { attach() } }
+    }
+
+    /// `immediate`: its picture is there in the very frame it first goes on
+    /// screen, as new work's robot and magic wand are. A scene already
+    /// read (`preload`) is put up at once; one not yet read is read here, on
+    /// the main thread, rather than leave a blank frame while it arrives.
+    public init(scene: StateScene, size: CGFloat, play: Play = .onAppear, replayLabel: String, immediate: Bool = false) {
         self.scene = scene
         self.sceneSize = size
         self.play = play
+        self.immediate = immediate
         animationView = LottieAnimationView(configuration: LottieConfiguration(renderingEngine: .coreAnimation))
         super.init(frame: CGRect(x: 0, y: 0, width: size, height: size))
         animationView.contentMode = .scaleAspectFit
@@ -138,29 +192,67 @@ public final class StateSceneView: UIView {
 
     // MARK: Loading
 
-    private func load() {
+    /// `switching`: from one scene to another on screen, where one already
+    /// read is shown at once rather than a blank frame while it arrives.
+    private func load(switching: Bool = false) {
         loading?.cancel()
         animationView.stop()
         animationView.animation = nil
+        pending = nil
         isPlaying = false
         hasPlayed = false
         let scene = scene
+        if immediate || switching, let animation = immediate ? Self.read(scene) : Self.cache.object(forKey: scene.rawValue as NSString) {
+            loading = nil
+            pending = animation
+            attach()
+            return
+        }
         loading = Task { [weak self] in
             let animation = await Task.detached(priority: .userInitiated) { Self.read(scene) }.value
             guard let self, !Task.isCancelled, self.scene == scene, let animation else { return }
-            self.animationView.animation = animation
-            self.apply()
+            self.pending = animation
+            self.attach()
+        }
+    }
+
+    /// Puts the read animation on screen, unless it `waits`.
+    private func attach() {
+        guard !waits, let animation = pending else { return }
+        pending = nil
+        animationView.animation = animation
+        apply()
+    }
+
+    /// Each scene read once: Lottie's models are immutable, so every view
+    /// showing a scene, now or later, shares one.
+    private nonisolated(unsafe) static let cache = NSCache<NSString, LottieAnimation>()
+
+    /// Forgets every scene read, as at launch. Tests start cold with this.
+    static func forgetRead() {
+        cache.removeAllObjects()
+    }
+
+    /// Reads `scenes` off the main thread ahead of need, from app launch, so
+    /// a view made `immediate` finds them read and costs the main thread
+    /// nothing.
+    public static func preload(_ scenes: [StateScene]) {
+        Task.detached(priority: .utility) {
+            for scene in scenes { _ = read(scene) }
         }
     }
 
     /// The scene's bytes, read and decoded off the main thread. A file that
     /// is missing or will not decode leaves the view empty, on purpose.
     nonisolated static func read(_ scene: StateScene) -> LottieAnimation? {
+        if let animation = cache.object(forKey: scene.rawValue as NSString) { return animation }
         guard let url = Bundle.module.url(forResource: scene.rawValue, withExtension: "json")
             ?? Bundle.module.url(forResource: scene.rawValue, withExtension: "json", subdirectory: "Animations"),
-            let data = try? Data(contentsOf: url)
+            let data = try? Data(contentsOf: url),
+            let animation = try? LottieAnimation.from(data: data)
         else { return nil }
-        return try? LottieAnimation.from(data: data)
+        cache.setObject(animation, forKey: scene.rawValue as NSString)
+        return animation
     }
 
     // MARK: Playing
@@ -170,10 +262,32 @@ public final class StateSceneView: UIView {
     public func replay() {
         guard !UIAccessibility.isReduceMotionEnabled, animationView.animation != nil, !isPlaying else { return }
         animationView.currentProgress = 0
-        start()
+        guard scene.restsOnFirstFrame else {
+            start()
+            return
+        }
+        // Once through, then its first frame again.
+        hasPlayed = true
+        isPlaying = true
+        animationView.play(fromProgress: 0, toProgress: 1, loopMode: .playOnce) { [weak self] finished in
+            guard let self, finished, self.isPlaying else { return }
+            self.isPlaying = false
+            self.hold()
+        }
+    }
+
+    /// The frame it holds: its first, or its last.
+    private func hold() {
+        animationView.currentProgress = scene.restsOnFirstFrame ? 0 : 1
+    }
+
+    /// Hears every tap, motion reduced or not.
+    public var onTap: (() -> Void)? {
+        didSet { applyAccessibility() }
     }
 
     @objc private func tapped() {
+        onTap?()
         replay()
     }
 
@@ -223,7 +337,7 @@ public final class StateSceneView: UIView {
             // The pose it was drawn to return to, held, for good.
             isPlaying = false
             animationView.pause()
-            animationView.currentProgress = 1
+            hold()
             return
         }
         guard isVisible else {
@@ -236,10 +350,15 @@ public final class StateSceneView: UIView {
             return
         }
         guard !isPlaying else { return }
+        if scene.restsOnFirstFrame {
+            // It moves only when asked; a play cut short goes back to rest.
+            if animationView.currentProgress != 0 { hold() }
+            return
+        }
         switch play {
         case .onDemand where !hasPlayed:
             // Never played on its own: the held frame from the start.
-            animationView.currentProgress = 1
+            hold()
         case .onDemand, .onAppear:
             // Mid-play and interrupted, or appearing for the first time.
             guard !hasPlayed || animationView.currentProgress < 1 else { return }
@@ -250,12 +369,13 @@ public final class StateSceneView: UIView {
     private func start() {
         hasPlayed = true
         isPlaying = true
-        animationView.play(fromProgress: animationView.currentProgress, toProgress: 1, loopMode: .playOnce) { [weak self] finished in
+        animationView.play(fromProgress: animationView.currentProgress, toProgress: 1, loopMode: .playOnce) { [weak self] _ in
             guard let self else { return }
             self.isPlaying = false
-            // Hold the last frame whether it ran to the end or was stopped
-            // at it; a pause mid-way leaves progress where it was.
-            if finished { self.animationView.currentProgress = 1 }
+            // A play that ran to the end holds its last frame by itself; a
+            // pause mid-way leaves progress where it was. Setting progress
+            // here would rebuild every layer's animations on the main
+            // thread, tens of milliseconds, as each play ends.
         }
     }
 
@@ -267,7 +387,7 @@ public final class StateSceneView: UIView {
         let offered = !UIAccessibility.isReduceMotionEnabled
         isAccessibilityElement = offered
         accessibilityTraits = offered ? .button : .none
-        isUserInteractionEnabled = offered
+        isUserInteractionEnabled = offered || onTap != nil
     }
 }
 #endif

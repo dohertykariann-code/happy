@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import HappyAnalytics
 import HappyCore
 import HappyLayout
 import HappyWire
@@ -63,6 +64,11 @@ final class SessionListViewController: UIViewController {
     private lazy var actions = HomeSessionActions(context: context, session: session, host: self)
     private let changelogMarker = ChangelogReadMarker(storage: UserDefaultsStore(suiteName: ChangelogReadMarker.suiteName))
     private var nativeUpdateObservation: AccountsObservation?
+    private var migrationFlagObservation: AccountsObservation?
+    /// A model from the store has arrived, so the settings are known.
+    private var hasModel = false
+    /// A paired Happy Agent takes the migration card away.
+    private var accountsObservation: AccountsObservation?
 
     /// Where rows start and stop under home's header and dock.
     var contentInsets: HomeContentInsets? {
@@ -126,9 +132,23 @@ final class SessionListViewController: UIViewController {
         banners.onTroubleshoot = { [weak self] in self?.openTroubleshoot() }
         banners.onNativeUpdate = { [weak self] in self?.openStore() }
         banners.onWhatsNew = { [weak self] in self?.openWhatsNew() }
+        banners.onMigration = { [weak self] path in
+            guard let self else { return }
+            push(.desktopMigration(path), context: context)
+        }
+        banners.onCloseMigration = { [weak self] path in
+            DesktopMigrationCard.close(path)
+            self?.updateBanners()
+        }
+        accountsObservation = context.account.observeAccounts { [weak self] _ in self?.updateBanners() }
         nativeUpdateObservation = NativeUpdateCheck.shared.observe { [weak self] in
             self?.updateBanners()
         }
+        migrationFlagObservation = MigrationNoteFlag.shared.observe { [weak self] in
+            self?.updateBanners()
+        }
+        // The card's flag, asked again each time the app comes back.
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshMigrationFlag), name: UIApplication.didBecomeActiveNotification, object: nil)
         registerForTraitChanges([UITraitDisplayScale.self, UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in
             self.requestTextEnvironment()
         }
@@ -168,7 +188,12 @@ final class SessionListViewController: UIViewController {
         let previous = model
         model = next
         updateUltraList()
-        if next.offline != previous.offline { updateBanners() }
+        // Asked once the settings say whether the person opted out.
+        if !hasModel || next.analyticsOptOut != previous.analyticsOptOut {
+            hasModel = true
+            refreshMigrationFlag()
+        }
+        if next.offline != previous.offline || next.hasServerAgent != previous.hasServerAgent || next.analyticsOptOut != previous.analyticsOptOut { updateBanners() }
         return changeset.touchedRows
     }
 
@@ -223,7 +248,15 @@ final class SessionListViewController: UIViewController {
         var environment: HomeTextEnvironment
     }
 
-    /// HomeListHeader.tsx: the offline plaque, then the update banner.
+    /// The migration card's PostHog flag, for this install; never
+    /// asked for someone who opted out of analytics, here or on this device.
+    @objc private func refreshMigrationFlag() {
+        guard hasModel, context.account.session === session else { return }
+        Analytics.shared.refreshMigrationFlag(accountOptedOut: model.analyticsOptOut)
+    }
+
+    /// HomeListHeader.tsx: the offline plaque, then the update banner,
+    /// under the migration card.
     private func updateBanners() {
         guard isViewLoaded else { return }
         var offlineTitle: String?
@@ -235,7 +268,12 @@ final class SessionListViewController: UIViewController {
         let state = HomeBanners(
             offlineTitle: offlineTitle,
             nativeUpdate: NativeUpdateCheck.shared.updateURL != nil,
-            whatsNew: changelogMarker.hasUnread(latestTitle: ChangelogViewController.bundled.latestTitle)
+            whatsNew: changelogMarker.hasUnread(latestTitle: ChangelogViewController.bundled.latestTitle),
+            migration: DesktopMigrationCard.path(
+                context.account,
+                serverAgent: model.hasServerAgent,
+                flag: MigrationNoteFlag.shared.isOn(optedOut: model.analyticsOptOut)
+            )
         )
         guard state != bannerState else { return }
         bannerState = state
@@ -253,7 +291,7 @@ final class SessionListViewController: UIViewController {
             return
         }
         guard let environment = textEnvironment else { return }
-        let key = HeaderKey(banners: state, width: view.bounds.width, maxWidth: ContentWidth.maxWidth, environment: environment)
+        let key = HeaderKey(banners: state, width: rendered.contentWidth, maxWidth: ContentWidth.maxWidth, environment: environment)
         guard key.width > 0, key != headerRequested else { return }
         headerRequested = key
         headerTask = Task { @MainActor [weak self] in
@@ -272,7 +310,9 @@ final class SessionListViewController: UIViewController {
         // The words the height was measured with.
         banners.content = key.banners
         banners.frame = CGRect(x: 0, y: 0, width: key.width, height: height)
-        ultraList.setBanner(banners, height: height)
+        ultraList.setBanner(banners, height: height) { width in
+            HomeRowMeasurer.headerHeight(key.banners, width: width, maxWidth: key.maxWidth, environment: key.environment)
+        }
     }
 
     private func openTroubleshoot() {
@@ -334,7 +374,7 @@ final class SessionListViewController: UIViewController {
 
     private func updateUltraList() {
         guard isViewLoaded, let environment = textEnvironment else { return }
-        ultraList.update(.init(model: model, width: view.bounds.width, environment: environment, dark: traitCollection.userInterfaceStyle == .dark, selected: selectedSessionId, archiveModels: archiveModels, viewportHeight: view.bounds.height))
+        ultraList.update(.init(model: model, width: rendered.contentWidth, environment: environment, dark: traitCollection.userInterfaceStyle == .dark, selected: selectedSessionId, archiveModels: archiveModels, viewportHeight: view.bounds.height))
     }
 
     func setArchiveModels(_ models: HomeArchiveModels?, settings: HomeArchiveSettings?) {
