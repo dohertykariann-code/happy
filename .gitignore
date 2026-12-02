@@ -51,6 +51,8 @@ packages/dev-environments/data/
 # Dependency cache and build-artifact backups (never belong in git)
 .pnpm-store/
 **/dist.backup-*/
+# Expo local state
+.expo/
 
 # Development planning notes (keep local, don't commit)
 notes/
