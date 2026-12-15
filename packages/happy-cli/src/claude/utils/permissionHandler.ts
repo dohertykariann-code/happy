@@ -6,11 +6,15 @@
  */
 
 import { logger } from "@/lib";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { CanCallToolOptions, PermissionResult } from "../sdk/types";
 import { Session } from "../session";
 import { EnhancedMode, PermissionMode } from "../loop";
 import { getToolDescriptor } from "./getToolDescriptor";
 import { isClaudeBypassEquivalent, mapToClaudeMode } from "./permissionMode";
+import { deriveBashPermissionPrefix, matchesBashPermissionPrefix } from "./bashPermission";
 
 export interface PermissionResponse {
     id: string;
@@ -33,6 +37,17 @@ interface PendingRequest {
 type PermissionResponseForLookup = Pick<PermissionResponse, 'approved' | 'mode' | 'reason'>;
 export type PermissionResponseLookup = Pick<ReadonlyMap<string, PermissionResponseForLookup>, 'get' | 'has'>;
 
+function readDefaultPermissionMode(configDir?: string): PermissionMode | undefined {
+    const settingsPath = join(configDir || homedir(), configDir ? 'settings.json' : '.claude/settings.json');
+    try {
+        const settings = JSON.parse(readFileSync(settingsPath, 'utf8')) as { permissions?: { defaultMode?: unknown } };
+        const defaultMode = settings.permissions?.defaultMode;
+        return typeof defaultMode === 'string' ? defaultMode as PermissionMode : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
 export class PermissionHandler {
     private responses = new Map<string, PermissionResponse>();
     private pendingRequests = new Map<string, PendingRequest>();
@@ -41,12 +56,14 @@ export class PermissionHandler {
     private allowedBashLiterals = new Set<string>();
     private allowedBashPrefixes = new Set<string>();
     private permissionMode: PermissionMode = 'default';
+    private readonly defaultPermissionMode: PermissionMode | undefined;
     private onPermissionRequestCallback?: (toolCallId: string) => void;
     /** Callback to change permission mode on the active query (set by claudeRemote) */
     private setPermissionModeCallback?: (mode: PermissionMode) => Promise<void>;
 
     constructor(session: Session) {
         this.session = session;
+        this.defaultPermissionMode = readDefaultPermissionMode(session.claudeEnvVars?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR);
         this.setupClientHandler();
     }
 
@@ -57,13 +74,38 @@ export class PermissionHandler {
         this.onPermissionRequestCallback = callback;
     }
 
+    /**
+     * Resolves an app-supplied mode before it reaches either this handler or
+     * the SDK. acceptEdits must not silently downgrade a more permissive
+     * current/configured mode.
+     */
+    getEffectiveMode(mode: PermissionMode | undefined): PermissionMode | undefined {
+        if (mode !== 'acceptEdits') {
+            return mode;
+        }
+
+        // Only an `auto` baseline upgrades acceptEdits. A bypass baseline must
+        // not turn an explicit acceptEdits choice into "never ask".
+        if (this.defaultPermissionMode === 'auto') {
+            return this.defaultPermissionMode;
+        }
+
+        if (this.permissionMode === 'auto' || isClaudeBypassEquivalent(this.permissionMode)) {
+            return this.permissionMode;
+        }
+
+        return mode;
+    }
+
     handleModeChange(mode: PermissionMode | undefined) {
+        const effectiveMode = this.getEffectiveMode(mode);
         const previousMode = this.permissionMode;
+
         // An unset mode means "use Claude's own configuration", which this
         // handler cannot read. It is treated as 'default' for Happy's own
         // auto-approval decisions so an unknown mode can only make us ask more,
         // never less; the SDK still applies the real configured mode.
-        this.permissionMode = mode ?? 'default';
+        this.permissionMode = effectiveMode ?? 'default';
 
         // The message-queue hash excludes permissionMode, so a default -> yolo
         // switch never restarts the SDK query. Push the mapped mode into the
@@ -72,10 +114,10 @@ export class PermissionHandler {
         // Only a concrete mode is pushed: setPermissionMode has no way to say
         // "go back to inheriting", so switching to Default leaves the running
         // query where it is and takes effect on the next one.
-        if (mode !== undefined
+        if (effectiveMode !== undefined
             && this.setPermissionModeCallback
-            && mapToClaudeMode(previousMode) !== mapToClaudeMode(mode)) {
-            this.setPermissionModeCallback(mapToClaudeMode(mode)).catch((err) => {
+            && mapToClaudeMode(previousMode) !== mapToClaudeMode(effectiveMode)) {
+            this.setPermissionModeCallback(mapToClaudeMode(effectiveMode)).catch((err) => {
                 logger.debug('Failed to sync permission mode via SDK:', err);
             });
         }
@@ -109,7 +151,9 @@ export class PermissionHandler {
         }
 
         // Update permission mode
-        if (response.mode) {
+        if (response.mode === 'acceptEdits' && (this.permissionMode === 'auto' || isClaudeBypassEquivalent(this.permissionMode))) {
+            ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].forEach(tool => this.allowedTools.add(tool));
+        } else if (response.mode) {
             this.permissionMode = response.mode;
         }
 
@@ -172,7 +216,7 @@ export class PermissionHandler {
                 }
                 // Check prefix matches
                 for (const prefix of this.allowedBashPrefixes) {
-                    if (inputObj.command.startsWith(prefix)) {
+                    if (matchesBashPermissionPrefix(inputObj.command, prefix)) {
                         return { behavior: 'allow', updatedInput: input as Record<string, unknown> };
                     }
                 }
@@ -315,6 +359,10 @@ export class PermissionHandler {
         } else {
             // Literal match
             this.allowedBashLiterals.add(command);
+            const prefix = deriveBashPermissionPrefix(command);
+            if (prefix) {
+                this.allowedBashPrefixes.add(prefix);
+            }
         }
     }
 

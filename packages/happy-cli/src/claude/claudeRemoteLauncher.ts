@@ -358,7 +358,10 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                 return null;
                             }
                             modeHash = msg.hash;
-                            mode = msg.mode;
+                            mode = {
+                                ...msg.mode,
+                                permissionMode: permissionHandler.getEffectiveMode(msg.mode.permissionMode),
+                            };
                             permissionHandler.handleModeChange(mode.permissionMode);
 
                             // Per-message attachments are already claimed by the message
@@ -393,13 +396,13 @@ export async function claudeRemoteLauncher(session: Session): Promise<'switch' |
                                 logger.debug(`[remote] Combined ${contentBlocks.length - 1} image(s) with text message`);
                                 return {
                                     message: contentBlocks,
-                                    mode: msg.mode,
+                                    mode,
                                 };
                             }
 
                             return {
                                 message: msg.message,
-                                mode: msg.mode
+                                mode,
                             }
                         }
 

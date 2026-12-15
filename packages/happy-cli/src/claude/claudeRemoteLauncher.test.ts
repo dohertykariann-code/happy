@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { mockClaudeRemote, mockReadClaudeSessionRecap } = vi.hoisted(() => ({
+const { mockClaudeRemote, mockReadClaudeSessionRecap, mockGetEffectiveMode } = vi.hoisted(() => ({
     mockClaudeRemote: vi.fn(),
     mockReadClaudeSessionRecap: vi.fn(),
+    mockGetEffectiveMode: vi.fn((mode) => mode),
 }));
 
 vi.mock('./claudeRemote', () => ({ claudeRemote: mockClaudeRemote }));
@@ -23,6 +24,7 @@ vi.mock('./utils/permissionHandler', () => ({
         getResponseLookup = () => new Map();
         handleToolCall = vi.fn();
         handleModeChange = vi.fn();
+        getEffectiveMode = mockGetEffectiveMode;
     },
 }));
 
@@ -212,7 +214,30 @@ describe('claudeRemoteLauncher usage-cap failover', () => {
 });
 
 describe('claudeRemoteLauncher model switches', () => {
-    beforeEach(() => { mockClaudeRemote.mockReset(); });
+    beforeEach(() => {
+        mockClaudeRemote.mockReset();
+        mockGetEffectiveMode.mockReset();
+        mockGetEffectiveMode.mockImplementation(mode => mode);
+    });
+
+    it('carries the effective permission mode into a restarted query without changing other mode fields', async () => {
+        const { session, stop } = fixture();
+        const incomingMode = { permissionMode: 'acceptEdits', model: 'claude-opus-5', effort: 'high' as const };
+        (session.queue as any).waitForMessagesAndGetAsString = vi.fn().mockResolvedValueOnce({
+            message: 'continue', mode: incomingMode, hash: 'accept-edits', isolate: false,
+        });
+        mockGetEffectiveMode.mockReturnValue('auto');
+        mockClaudeRemote.mockImplementationOnce(async options => {
+            expect(await options.nextMessage()).toEqual({
+                message: 'continue',
+                mode: { ...incomingMode, permissionMode: 'auto' },
+            });
+            stop();
+        });
+
+        await claudeRemoteLauncher(session as any);
+        expect(mockGetEffectiveMode).toHaveBeenCalledWith('acceptEdits');
+    });
 
     it.each([false, true])('preserves images across consecutive switches (isolated: %s)', async isolate => {
         const { session, stop } = fixture();
